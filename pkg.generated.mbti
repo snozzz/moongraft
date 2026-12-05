@@ -2,10 +2,12 @@
 package "snozzz/moongraft"
 
 import {
+  "snozzz/moongraft/src/config_model",
   "snozzz/moongraft/src/cst",
   "snozzz/moongraft/src/diff3",
   "snozzz/moongraft/src/matcher",
   "snozzz/moongraft/src/merger",
+  "snozzz/moongraft/src/patch",
   "snozzz/moongraft/src/refactor",
   "snozzz/moongraft/src/report",
   "snozzz/moongraft/src/solver",
@@ -15,7 +17,13 @@ import {
 // Values
 pub fn analyze_renames(String, String, String, path? : StringView, language? : @cst.Language?) -> @refactor.RefactorAnalysis
 
+pub fn apply_patch(String, @patch.StructuralPatch, style? : @diff3.ConflictStyle) -> @patch.CherryPickResult
+
+pub fn cherry_pick(String, String, String, path? : StringView, language? : @cst.Language?, style? : @diff3.ConflictStyle) -> @patch.CherryPickResult
+
 pub fn evaluate_corpus() -> @report.SuiteSummary
+
+pub fn extract_patch(String, String, path? : StringView, language? : @cst.Language?) -> @patch.StructuralPatch
 
 pub fn inspect_cst_sexp(String, path? : StringView, language? : @cst.Language?) -> String
 
@@ -25,9 +33,13 @@ pub fn playground_merge_json(String, String, String, String, String) -> String
 
 pub fn reconcile_workspaces(Map[String, String], Array[Map[String, String]], propagate_renames? : Bool) -> @workspace.WorkspaceMergePlan
 
+pub fn semantic_config_diff(String, String, path? : StringView, language? : @cst.Language?) -> Result[Array[@config_model.ConfigPathChange], String]
+
 pub fn solve_conflicts(String, path? : StringView, language? : @cst.Language?, style? : @diff3.ConflictStyle) -> @solver.SolveResult
 
 pub fn structural_diff(String, String, path? : StringView, language? : @cst.Language?) -> Array[@matcher.StructuralEdit]
+
+pub fn validate_config(String, path? : StringView, language? : @cst.Language?) -> @config_model.ConfigValidationReport
 
 // Errors
 

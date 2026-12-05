@@ -2,9 +2,11 @@ import {
   "moonbitlang/core/argparse",
   "moonbitlang/core/env",
   "snozzz/moongraft",
+  "snozzz/moongraft/src/config_model",
   "snozzz/moongraft/src/cst",
   "snozzz/moongraft/src/diff3",
   "snozzz/moongraft/src/lang",
+  "snozzz/moongraft/src/patch",
   "snozzz/moongraft/src/report",
 }
 

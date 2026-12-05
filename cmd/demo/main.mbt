@@ -61,7 +61,7 @@ fn main {
     path="src/digest.mbt",
   )
   println(
-    "[1/4] MoonBit Move + Edit Merge -> Line diff3 conflicts: \{res_mbt.line_diff3_conflicts}, MoonGraft conflicts: \{res_mbt.conflict_count} (syntax_valid=\{res_mbt.syntax_valid})",
+    "[1/5] MoonBit Move + Edit Merge -> Line diff3 conflicts: \{res_mbt.line_diff3_conflicts}, MoonGraft conflicts: \{res_mbt.conflict_count} (syntax_valid=\{res_mbt.syntax_valid})",
   )
   println(res_mbt.merged_text)
 
@@ -76,7 +76,7 @@ fn main {
     path="package.json",
   )
   println(
-    "[2/4] package.json Trailing-Comma Merge -> Line diff3 conflicts: \{res_json.line_diff3_conflicts}, MoonGraft conflicts: \{res_json.conflict_count}",
+    "[2/5] package.json Trailing-Comma Merge -> Line diff3 conflicts: \{res_json.line_diff3_conflicts}, MoonGraft conflicts: \{res_json.conflict_count}",
   )
   println(res_json.merged_text)
 
@@ -91,15 +91,29 @@ fn main {
     path="src/cfg.mbt",
   )
   println(
-    "[3/4] Cross-Branch Rename Audit -> Detected \{analysis.renames.length()} rename(s), \{analysis.hazards.length()} stale call-site hazard(s):",
+    "[3/5] Cross-Branch Rename Audit -> Detected \{analysis.renames.length()} rename(s), \{analysis.hazards.length()} stale call-site hazard(s):",
   )
   for h in analysis.hazards {
     println("  ! \{h.suggestion}")
   }
   println("")
 
-  // Demo 4: Full 16-scenario multi-language benchmark summary
+  // Demo 4: Structural AST & Config 3-Way Cherry-Pick
+  let cp_base = "///|\npub fn rate_limit() -> Int {\n  100\n}\n"
+  let cp_commit = "///|\npub fn rate_limit() -> Int {\n  500\n}\n"
+  let cp_target = "///|\npub fn service_name() -> String {\n  \"gateway\"\n}\n\n///|\npub fn rate_limit() -> Int {\n  100\n}\n"
+  let cp_res = @moongraft.cherry_pick(
+    cp_base,
+    cp_commit,
+    cp_target,
+    path="src/policy.mbt",
+  )
+  println(
+    "[4/5] Structural 3-Way Cherry-Pick -> Applied \{cp_res.applied_hunks} hunk(s), conflicts: \{cp_res.conflict_count} (syntax_valid=\{cp_res.syntax_valid})",
+  )
+
+  // Demo 5: Full 24-scenario multi-language benchmark summary
   let suite = @moongraft.evaluate_corpus()
-  println("[4/4] Multi-Language Evaluation Corpus Summary:")
+  println("\n[5/5] Multi-Language Evaluation Corpus Summary:")
   println(@report.render_suite_markdown(suite))
 }

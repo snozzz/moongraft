@@ -41,3 +41,131 @@ test "top-level facade merge, structural_diff, solve_conflicts, and snapshot ins
   )
   assert_true(json_str.contains("\"moongraft_conflicts\": 0"))
 }
+
+///|
+test "toml 1.0 soundness: inline tables, root preamble vs uppercase headers, aot subtables, and cross-form conflicts" {
+  // 1. Inline table concurrent key addition: single-line, NO trailing comma
+  let b1 = "[dependencies]\nserde = { version = \"1.0\" }\n"
+  let l1 = "[dependencies]\nserde = { version = \"1.0\", features = [\"derive\"] }\n"
+  let r1 = "[dependencies]\nserde = { version = \"1.0\", optional = true }\n"
+  let res1 = @moongraft.merge(b1, l1, r1, path="Cargo.toml")
+  assert_true(res1.is_clean())
+  assert_true(
+    @moongraft.validate_config(res1.merged_text, path="Cargo.toml").valid,
+  )
+  assert_false(res1.merged_text.contains(", }"))
+
+  // 2. Root preamble keys stay at root even when uppercase `[Auth]` section is added
+  let b2 = "title = \"demo\"\n\n[server]\nport = 8080\n"
+  let l2 = "title = \"demo\"\ndebug = true\n\n[server]\nport = 8080\n"
+  let r2 = "title = \"demo\"\n\n[Auth]\nenabled = true\n\n[server]\nport = 8080\n"
+  let res2 = @moongraft.merge(b2, l2, r2, path="config.toml")
+  assert_true(res2.is_clean())
+  assert_true(
+    @moongraft.validate_config(res2.merged_text, path="config.toml").valid,
+  )
+  let root_diffs = @moongraft.semantic_config_diff(
+    b2,
+    res2.merged_text,
+    path="config.toml",
+  )
+  assert_eq(root_diffs.unwrap().length(), 2)
+
+  // 3. Multiple `[[fruits]]` entries with contextual `[fruits.physical]` subtables
+  let b3 = "[[fruits]]\nname = \"apple\"\n\n[fruits.physical]\ncolor = \"red\"\n\n[[fruits]]\nname = \"banana\"\n\n[fruits.physical]\ncolor = \"yellow\"\n"
+  let l3 = "[[fruits]]\nname = \"apple\"\n\n[fruits.physical]\ncolor = \"red\"\nshape = \"round\"\n\n[[fruits]]\nname = \"banana\"\n\n[fruits.physical]\ncolor = \"yellow\"\n"
+  let r3 = "[[fruits]]\nname = \"apple\"\n\n[fruits.physical]\ncolor = \"red\"\n\n[[fruits]]\nname = \"banana\"\n\n[fruits.physical]\ncolor = \"yellow\"\nweight = 120\n"
+  let res3 = @moongraft.merge(b3, l3, r3, path="fruits.toml")
+  assert_true(res3.is_clean())
+  assert_true(
+    @moongraft.validate_config(res3.merged_text, path="fruits.toml").valid,
+  )
+
+  // 4. Cross-container TOML 1.0 conflicts MUST report conflict_count >= 1 (even if line diff3 is clean!)
+  let b4 = "[dependencies]\ntokio = \"1.0\"\n"
+  let l4 = "[dependencies]\ntokio = \"1.0\"\nserde = \"1.0\"\n"
+  let r4 = "[dependencies]\ntokio = \"1.0\"\n\n[dependencies.serde]\nversion = \"1.0\"\nfeatures = [\"derive\"]\n"
+  let res4 = @moongraft.merge(b4, l4, r4, path="Cargo.toml")
+  assert_false(res4.is_clean())
+  assert_true(res4.conflict_count >= 1)
+
+  // 5. Sealed inline table extension via dotted key / subtable MUST conflict
+  let b5 = "point = { x = 1 }\n"
+  let l5 = "point = { x = 1, y = 2 }\n"
+  let r5 = "point = { x = 1 }\npoint.z = 3\n"
+  let res5 = @moongraft.merge(b5, l5, r5, path="point.toml")
+  assert_false(res5.is_clean())
+  assert_true(res5.conflict_count >= 1)
+}
+
+///|
+test "yaml 1.2 soundness: multi-doc streams, block scalar whitespace, flow maps, named steps, and duplicate-key conflicts" {
+  // 1. Multi-document Kubernetes stream (`---`) preserves edits in every document
+  let yb1 = "apiVersion: v1\nkind: Service\nmetadata:\n  name: web\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 2\n"
+  let yl1 = "apiVersion: v1\nkind: Service\nmetadata:\n  name: web\n  namespace: prod\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 2\n"
+  let yr1 = "apiVersion: v1\nkind: Service\nmetadata:\n  name: web\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 5\n"
+  let yres1 = @moongraft.merge(yb1, yl1, yr1, path="k8s.yaml")
+  assert_true(yres1.is_clean())
+  assert_true(
+    @moongraft.validate_config(yres1.merged_text, path="k8s.yaml").valid,
+  )
+  assert_true(yres1.merged_text.contains("namespace: prod"))
+  assert_true(yres1.merged_text.contains("replicas: 5"))
+
+  // 2. Block scalar indentation + chomping header `|2` + blank line edits are strictly conserved
+  let yb2 = "script: |2\n    echo start\n    echo end\ntimeout: 30\n"
+  let yl2 = "script: |2\n    echo start\n\n      echo indented\n    echo end\ntimeout: 30\n"
+  let yr2 = "script: |2\n    echo start\n    echo end\ntimeout: 60\n"
+  let yres2 = @moongraft.merge(yb2, yl2, yr2, path="ci.yaml")
+  assert_true(yres2.is_clean())
+  assert_true(
+    @moongraft.validate_config(yres2.merged_text, path="ci.yaml").valid,
+  )
+  assert_true(yres2.merged_text.contains("\n\n      echo indented\n"))
+  assert_true(yres2.merged_text.contains("timeout: 60"))
+
+  // 3. Empty mapping header (`config:\n`) populated independently on both sides
+  let yb3 = "name: svc\nconfig:\n"
+  let yl3 = "name: svc\nconfig:\n  host: localhost\n"
+  let yr3 = "name: svc\nconfig:\n  port: 9000\n"
+  let yres3 = @moongraft.merge(yb3, yl3, yr3, path="svc.yaml")
+  assert_true(yres3.is_clean())
+  assert_true(
+    @moongraft.validate_config(yres3.merged_text, path="svc.yaml").valid,
+  )
+  assert_true(yres3.merged_text.contains("host: localhost"))
+  assert_true(yres3.merged_text.contains("port: 9000"))
+
+  // 4. Competing YAML scalar edits (`app:v2` vs `worker:v1`) NEVER sub-line splice into `worker:v2`
+  let yb4 = "image: app:v1\n"
+  let yl4 = "image: app:v2\n"
+  let yr4 = "image: worker:v1\n"
+  let yres4 = @moongraft.merge(yb4, yl4, yr4, path="deploy.yaml")
+  assert_false(yres4.is_clean())
+  assert_true(yres4.conflict_count >= 1)
+
+  // 5. Quoted `"port"` vs unquoted `port` with different values MUST conflict, never emit duplicate keys
+  let yb5 = "service:\n  host: 0.0.0.0\n"
+  let yl5 = "service:\n  host: 0.0.0.0\n  \"port\": 8080\n"
+  let yr5 = "service:\n  host: 0.0.0.0\n  port: 9090\n"
+  let yres5 = @moongraft.merge(yb5, yl5, yr5, path="service.yaml")
+  assert_false(yres5.is_clean())
+  assert_true(yres5.conflict_count >= 1)
+}
+
+///|
+test "top-level facade extract_patch, apply_patch, and cherry_pick on diverged config and code" {
+  let c_base = "[server]\nhost = \"127.0.0.1\"\nport = 8080\n"
+  let c_mod = "[server]\nhost = \"127.0.0.1\"\nport = 9090\ntls = true\n"
+  let target = "title = \"prod\"\n\n[logging]\nlevel = \"info\"\n\n[server]\nhost = \"127.0.0.1\"\nport = 8080\n"
+
+  let patch = @moongraft.extract_patch(c_base, c_mod, path="app.toml")
+  assert_eq(patch.config_changes.length(), 2)
+
+  let cp = @moongraft.apply_patch(target, patch)
+  assert_true(cp.is_clean())
+  assert_true(@moongraft.validate_config(cp.merged_text, path="app.toml").valid)
+  assert_true(cp.merged_text.contains("port = 9090"))
+  assert_true(cp.merged_text.contains("tls = true"))
+  assert_true(cp.merged_text.contains("level = \"info\""))
+}
