@@ -128,9 +128,131 @@ pub fn inspect_cst_sexp(
 }
 
 ///|
-/// Run the built-in 16-case multi-language evaluation benchmark suite.
+/// Run the built-in 24-case multi-language evaluation benchmark suite.
 pub fn evaluate_corpus() -> @report.SuiteSummary {
   @report.run_benchmark_suite()
+}
+
+///|
+/// Strictly validate a configuration document (`JSON`, `TOML 1.0`, `YAML 1.2`)
+/// against specification-level lexical, indentation, table-sealing, and duplicate-key rules.
+///
+/// # Example
+/// ```mbt check
+/// test {
+///   let ok_rep = @moongraft.validate_config(
+///     "[package]\nname = \"demo\"\n",
+///     path="Cargo.toml",
+///   )
+///   inspect(ok_rep.valid, content="true")
+///   let bad_rep = @moongraft.validate_config(
+///     "serde = { version = \"1.0\", }\n",
+///     path="Cargo.toml",
+///   )
+///   inspect(bad_rep.valid, content="false")
+/// }
+/// ```
+pub fn validate_config(
+  source : String,
+  path~ : StringView = "",
+  language~ : @cst.Language? = None,
+) -> @config_model.ConfigValidationReport {
+  let lang = match language {
+    Some(l) => l
+    None => @lang.detect_language(path, content=source)
+  }
+  @config_model.validate_config_strict(source, lang)
+}
+
+///|
+/// Compute structured path-level semantic differences (`Added`, `Removed`, `Modified`)
+/// between two `JSON`, `TOML`, or `YAML` configuration documents.
+///
+/// # Example
+/// ```mbt check
+/// test {
+///   let d = @moongraft.semantic_config_diff(
+///     "port: 80\n",
+///     "port: 8080\ntls: true\n",
+///     path="app.yaml",
+///   )
+///   inspect(d is Ok(_), content="true")
+/// }
+/// ```
+pub fn semantic_config_diff(
+  old_source : String,
+  new_source : String,
+  path~ : StringView = "",
+  language~ : @cst.Language? = None,
+) -> Result[Array[@config_model.ConfigPathChange], String] {
+  let lang = match language {
+    Some(l) => l
+    None => @lang.detect_language(path, content=new_source)
+  }
+  let v_old = match @config_model.parse_config_strict(old_source, lang) {
+    Ok(v) => v
+    Err(e) => return Err("Old config invalid: " + e)
+  }
+  let v_new = match @config_model.parse_config_strict(new_source, lang) {
+    Ok(v) => v
+    Err(e) => return Err("New config invalid: " + e)
+  }
+  Ok(@config_model.diff_config_values(v_old, v_new))
+}
+
+///|
+/// Extract a portable `StructuralPatch` (CST declaration hunks + semantic config path changes)
+/// from `(base -> modified)`.
+pub fn extract_patch(
+  base : String,
+  modified : String,
+  path~ : StringView = "",
+  language~ : @cst.Language? = None,
+) -> @patch.StructuralPatch {
+  @patch.extract_structural_patch(base, modified, path~, language~)
+}
+
+///|
+/// Apply a `StructuralPatch` onto a diverged `target` revision using 3-way CST & config weaving.
+pub fn apply_patch(
+  target : String,
+  patch : @patch.StructuralPatch,
+  style~ : @diff3.ConflictStyle = @diff3.Diff3,
+) -> @patch.CherryPickResult {
+  @patch.apply_structural_patch(target, patch, style~)
+}
+
+///|
+/// Perform a syntax-aware 3-way structural cherry-pick of `(commit_base -> commit_modified)`
+/// onto `target`.
+///
+/// # Example
+/// ```mbt check
+/// test {
+///   let c_base = "///|\npub fn f() -> Int {\n  1\n}\n"
+///   let c_mod = "///|\npub fn f() -> Int {\n  2\n}\n"
+///   let target = "///|\npub fn g() -> Int {\n  10\n}\n\n///|\npub fn f() -> Int {\n  1\n}\n"
+///   let cp = @moongraft.cherry_pick(c_base, c_mod, target, path="lib.mbt")
+///   inspect(cp.conflict_count, content="0")
+///   inspect(cp.syntax_valid, content="true")
+/// }
+/// ```
+pub fn cherry_pick(
+  commit_base : String,
+  commit_modified : String,
+  target : String,
+  path~ : StringView = "",
+  language~ : @cst.Language? = None,
+  style~ : @diff3.ConflictStyle = @diff3.Diff3,
+) -> @patch.CherryPickResult {
+  @patch.cherry_pick_3way(
+    commit_base,
+    commit_modified,
+    target,
+    path~,
+    language~,
+    style~,
+  )
 }
 
 ///|

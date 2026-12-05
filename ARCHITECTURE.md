@@ -13,8 +13,8 @@ Syntax-aware 3-way code merging faces an asymmetric risk profile: **a false conf
    - **Commutativity on Keyed Containers**: When branches $A$ and $B$ perform non-conflicting insertions/edits on `CommutativeByKey` containers (JSON objects, TOML tables, `moon.pkg` imports), deterministic anchor + lexicographical tie-breaking guarantees $\text{merge}(O, A, B) = \text{merge}(O, B, A)$.
 3. **Zero Silent Data Loss on True Conflicts**:
    `Delete-Modify`, `Modify-Delete`, and conflicting scalar `Add-Add` / `Modify-Modify` edits always emit localized Git conflict markers (`diff3`, `zdiff3`, or `merge`).
-4. **Post-Merge Syntactic & Duplicate-Signature Soundness Gate**:
-   Every candidate clean merge ($0$ conflicts) is re-parsed by `verify_well_formed(merged_text, lang)` to check (a) zero parser error fragments, (b) balanced global delimiters outside strings/comments, and (c) zero duplicate semantic signatures (`find_duplicate_signatures`). If any check fails, `MoonGraft` automatically falls back to conservative line-based `diff3`.
+4. **Post-Merge Syntactic & 3-Way Semantic Conservation Gate (`src/config_model`)**:
+   Every candidate clean merge ($0$ conflicts) is verified by both `verify_well_formed(merged_text, lang)` and, for JSON/TOML/YAML, `verify_3way_config_conservation(base, left, right, merged, lang)`—enforcing full TOML 1.0 table/inline-table immutability, YAML 1.2 multi-document & duplicate-key rules, and mathematical 3-way semantic conservation of every key/document/sequence delta. If even fallback line `diff3` would emit invalid or lossy config with 0 conflicts, `safe_fallback_result` wraps the conflict explicitly (`conflict_count >= 1`).
 
 ---
 
@@ -59,4 +59,9 @@ In accordance with **Dimension 04 (开发与验证能力)**, `MoonGraft` was dev
    - *Fix*: Registered `@cst.MappingEntry` in `is_fixed_tuple_node`, enabling clean recursive weaving of named YAML workflow steps.
 4. **Rust Lifetime Annotations vs Single-Quoted Literals (`src/lang/code_cst.mbt`)**:
    - *Symptom*: Property matrix test `lang_matrix_test.mbt` on `pub fn trim_view<'a>(input: &'a str) -> &'a str { ... }` caught `scan_quoted_string()` consuming from the first `'a` to the second `'a` across generic parameters and skipping `{`.
-   - *Fix*: Added `is_rust_lifetime_token` lookahead distinguishing `'lifetime` identifiers from `'c'`/`'\n'` character literals and JS/TS single-quoted strings.
+5. **TOML 1.0 Cross-Container Immutability & Inline Table Trailing Commas (`src/config_model/toml_parser.mbt`, `src/merger/commutative.mbt`)**:
+   - *Symptom*: Merging parallel TOML inline table additions emitted JSON-style trailing commas (`{ a = 1, }`), root preamble keys sorted lexicographically after uppercase `[Auth]` headers, and cross-form edits (`serde = "1.0"` + `[dependencies.serde]`) produced invalid TOML even under line `diff3` (`conflict_count = 0`).
+   - *Fix*: Added `src/config_model/toml_parser.mbt` + `verify_3way_config_conservation`, disallowed trailing commas on TOML `ObjectNode`, pinned `"!00_toml_root"` at index 0, nested contextual `[aot.sub]` subtables under owning `[[aot]]` entries, and added `safe_fallback_result` so invalid `diff3` outputs always emit explicit conflict markers.
+6. **YAML 1.2 Multi-Document Streams & Block Scalar Whitespace Conservation (`src/lang/yaml_cst.mbt`, `src/cst/node.mbt`)**:
+   - *Symptom*: Treating `---` as trivia merged multi-document Kubernetes manifests into a single mapping, and normalizing whitespace inside `StringLiteral` structural hashes ignored indentation/blank-line edits inside `|`/`>` block scalars.
+   - *Fix*: Preserved exact string content in `StringLiteral` structural hashes, split `---`/`...` streams into indexed `yamldoc#i` `ModuleBlock`s, canonicalized quoted/unquoted keys, disabled config sub-line token splicing, and verified 1,000/1,000 randomized differential trials against Python `tomllib` and `PyYAML`.

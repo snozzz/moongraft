@@ -173,14 +173,97 @@ fn build_cli() -> @argparse.Command {
     ],
   )
 
+  let validate_cmd = @argparse.Command(
+    "validate-config",
+    about="Strictly validate JSON, TOML 1.0, or YAML 1.2 configuration files",
+    options=[
+      @argparse.OptionArg(
+        "lang",
+        long="lang",
+        about="Explicit config language override (json, toml, yaml)",
+      ),
+    ],
+    flags=[
+      @argparse.FlagArg(
+        "json",
+        long="json",
+        about="Emit JSON validation report",
+      ),
+    ],
+    positionals=[@argparse.PositionArg("file", about="Configuration file path")],
+  )
+
+  let cfg_diff_cmd = @argparse.Command(
+    "config-diff",
+    about="Compute semantic path-level diff between two JSON/TOML/YAML configs",
+    options=[
+      @argparse.OptionArg(
+        "lang",
+        long="lang",
+        about="Explicit config language override (json, toml, yaml)",
+      ),
+    ],
+    flags=[
+      @argparse.FlagArg("json", long="json", about="Emit JSON path-change list"),
+    ],
+    positionals=[
+      @argparse.PositionArg("old", about="Old configuration file"),
+      @argparse.PositionArg("new", about="New configuration file"),
+    ],
+  )
+
+  let cherry_pick_cmd = @argparse.Command(
+    "cherry-pick",
+    about="Structurally cherry-pick AST & config changes from (base -> commit) onto target",
+    options=[
+      @argparse.OptionArg(
+        "output",
+        short='o',
+        long="output",
+        about="Write cherry-picked output to file",
+      ),
+      @argparse.OptionArg(
+        "path",
+        short='p',
+        long="path",
+        about="Logical file path for language detection",
+      ),
+      @argparse.OptionArg(
+        "lang",
+        long="lang",
+        about="Explicit language override",
+      ),
+      @argparse.OptionArg(
+        "style",
+        short='s',
+        long="style",
+        about="Conflict marker style: diff3 (default), zdiff3, or merge",
+        default_values=["diff3"],
+      ),
+    ],
+    flags=[
+      @argparse.FlagArg(
+        "json",
+        long="json",
+        about="Emit JSON cherry-pick report",
+      ),
+    ],
+    positionals=[
+      @argparse.PositionArg("base", about="Commit parent file"),
+      @argparse.PositionArg("commit", about="Commit modified file"),
+      @argparse.PositionArg("target", about="Target branch file"),
+    ],
+  )
+
   @argparse.Command(
     "moongraft",
-    version="0.1.0",
-    about="MoonGraft: Syntax-aware 3-way CST merge engine & multi-agent Git merge driver",
+    version="0.3.0",
+    about="MoonGraft: Syntax-aware 3-way CST merge engine, strict config guard & Git merge driver",
     subcommand_required=true,
     arg_required_else_help=true,
     subcommands=[
-      merge_cmd, solve_cmd, diff_cmd, inspect_cmd, rename_cmd, bench_cmd, setup_cmd,
+      merge_cmd, solve_cmd, diff_cmd, cherry_pick_cmd, validate_cmd, cfg_diff_cmd,
+      inspect_cmd, rename_cmd, bench_cmd, setup_cmd,
     ],
   )
 }
@@ -253,6 +336,9 @@ fn main {
         Some(("merge", sub)) => run_merge_subcommand(sub)
         Some(("solve", sub)) => run_solve_subcommand(sub)
         Some(("diff", sub)) => run_diff_subcommand(sub)
+        Some(("cherry-pick", sub)) => run_cherry_pick_subcommand(sub)
+        Some(("validate-config", sub)) => run_validate_config_subcommand(sub)
+        Some(("config-diff", sub)) => run_config_diff_subcommand(sub)
         Some(("inspect", sub)) => run_inspect_subcommand(sub)
         Some(("analyze-renames", sub)) => run_analyze_renames_subcommand(sub)
         Some(("bench-suite", sub)) => run_bench_suite_subcommand(sub)
@@ -535,6 +621,147 @@ fn run_analyze_renames_subcommand(sub : @argparse.Matches) -> Unit {
   }
 
   if flag_on(sub, "fail_on_hazard") && !analysis.hazards.is_empty() {
+    @env.exit(1)
+  }
+}
+
+///|
+fn run_validate_config_subcommand(sub : @argparse.Matches) -> Unit {
+  let file_path = first_val(sub, "file").unwrap_or("")
+  let src = match io_read_file(file_path) {
+    Ok(s) => s
+    Err(e) => {
+      io_eprintln("moongraft: " + e)
+      @env.exit(2)
+    }
+  }
+  let rep = @moongraft.validate_config(
+    src,
+    path=file_path,
+    language=parse_lang_opt(sub),
+  )
+  if flag_on(sub, "json") {
+    let j : Json = ToJson::to_json(rep)
+    io_print_raw(j.stringify(indent=2) + "\n")
+  } else if rep.valid {
+    io_print_raw(
+      "OK: \{file_path} (\{rep.language.slug()}, \{rep.document_count} document(s)) is strictly valid.\n",
+    )
+  } else {
+    io_eprintln("INVALID (\{rep.language.slug()}): " + rep.errors.join("; "))
+  }
+  if !rep.valid {
+    @env.exit(1)
+  }
+}
+
+///|
+fn run_config_diff_subcommand(sub : @argparse.Matches) -> Unit {
+  let old_path = first_val(sub, "old").unwrap_or("")
+  let new_path = first_val(sub, "new").unwrap_or("")
+  let old_src = match io_read_file(old_path) {
+    Ok(s) => s
+    Err(e) => {
+      io_eprintln("moongraft: " + e)
+      @env.exit(2)
+    }
+  }
+  let new_src = match io_read_file(new_path) {
+    Ok(s) => s
+    Err(e) => {
+      io_eprintln("moongraft: " + e)
+      @env.exit(2)
+    }
+  }
+  match
+    @moongraft.semantic_config_diff(
+      old_src,
+      new_src,
+      path=new_path,
+      language=parse_lang_opt(sub),
+    ) {
+    Ok(changes) =>
+      if flag_on(sub, "json") {
+        let j : Json = ToJson::to_json(changes)
+        io_print_raw(j.stringify(indent=2) + "\n")
+      } else if changes.is_empty() {
+        io_print_raw("No semantic configuration changes.\n")
+      } else {
+        for chg in changes {
+          let sym = match chg.kind {
+            @config_model.Added => "+"
+            @config_model.Removed => "-"
+            @config_model.Modified => "~"
+          }
+          let detail = match (chg.old_value, chg.new_value) {
+            (None, Some(nv)) => nv
+            (Some(ov), None) => ov + " -> (deleted)"
+            (Some(ov), Some(nv)) => ov + " -> " + nv
+            (None, None) => ""
+          }
+          io_print_raw("[\{sym}] \{chg.path}: \{detail}\n")
+        }
+      }
+    Err(msg) => {
+      io_eprintln("moongraft config-diff: " + msg)
+      @env.exit(1)
+    }
+  }
+}
+
+///|
+fn run_cherry_pick_subcommand(sub : @argparse.Matches) -> Unit {
+  let base_p = first_val(sub, "base").unwrap_or("")
+  let commit_p = first_val(sub, "commit").unwrap_or("")
+  let target_p = first_val(sub, "target").unwrap_or("")
+  let base_src = match io_read_file(base_p) {
+    Ok(s) => s
+    Err(e) => {
+      io_eprintln("moongraft: " + e)
+      @env.exit(2)
+    }
+  }
+  let commit_src = match io_read_file(commit_p) {
+    Ok(s) => s
+    Err(e) => {
+      io_eprintln("moongraft: " + e)
+      @env.exit(2)
+    }
+  }
+  let target_src = match io_read_file(target_p) {
+    Ok(s) => s
+    Err(e) => {
+      io_eprintln("moongraft: " + e)
+      @env.exit(2)
+    }
+  }
+  let logical_path = first_val(sub, "path").unwrap_or(target_p)
+  let style_str = first_val(sub, "style").unwrap_or("diff3")
+  let style = @diff3.ConflictStyle::from_str(style_str).unwrap_or(@diff3.Diff3)
+  let patch = @moongraft.extract_patch(
+    base_src,
+    commit_src,
+    path=logical_path,
+    language=parse_lang_opt(sub),
+  )
+  let res = @patch.apply_structural_patch(target_src, patch, style~)
+
+  match first_val(sub, "output") {
+    Some(out_p) =>
+      match io_write_file(out_p, res.merged_text) {
+        Ok(_) => ()
+        Err(e) => {
+          io_eprintln("moongraft: " + e)
+          @env.exit(2)
+        }
+      }
+    None => if !flag_on(sub, "json") { io_print_raw(res.merged_text) }
+  }
+  if flag_on(sub, "json") {
+    let j : Json = ToJson::to_json(res)
+    io_print_raw(j.stringify(indent=2) + "\n")
+  }
+  if res.conflict_count > 0 {
     @env.exit(1)
   }
 }

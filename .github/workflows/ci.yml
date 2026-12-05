@@ -62,7 +62,11 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Run minimal demo script & 120-trial compiler-in-the-loop differential harness
+      - name: Ensure PyYAML is available for YAML 1.2 differential oracle
+        run: |
+          python3 -c "import yaml" 2>/dev/null || (sudo apt-get update && sudo apt-get install -y python3-yaml)
+
+      - name: Run minimal demo script & 1,000-trial differential soundness harness
         run: |
           ./demo.sh
           python3 scripts/verify_harness.py

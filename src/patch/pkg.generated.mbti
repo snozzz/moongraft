@@ -1,0 +1,74 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "snozzz/moongraft/src/patch"
+
+import {
+  "moonbitlang/core/debug",
+  "moonbitlang/core/json",
+  "snozzz/moongraft/src/config_model",
+  "snozzz/moongraft/src/cst",
+  "snozzz/moongraft/src/diff3",
+  "snozzz/moongraft/src/merger",
+}
+
+// Values
+pub fn apply_structural_patch(String, StructuralPatch, style? : @diff3.ConflictStyle, labels? : @diff3.MergeLabels) -> CherryPickResult
+
+pub fn cherry_pick_3way(String, String, String, path? : StringView, language? : @cst.Language?, style? : @diff3.ConflictStyle) -> CherryPickResult
+
+pub fn extract_structural_patch(String, String, path? : StringView, language? : @cst.Language?) -> StructuralPatch
+
+pub fn format_patch_summary(StructuralPatch) -> String
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub(all) struct CherryPickResult {
+  merged_text : String
+  conflict_count : Int32
+  line_diff3_conflicts : Int32
+  language : @cst.Language
+  syntax_valid : Bool
+  safety_fallback_used : Bool
+  applied_hunks : Int32
+  events : Array[@merger.ResolutionEvent]
+}
+pub fn CherryPickResult::is_clean(Self) -> Bool
+
+#derive(Eq, Hash, @debug.Debug, @json.ToJson)
+pub(all) enum PatchOpKind {
+  InsertDeclaration
+  ModifyDeclaration
+  DeleteDeclaration
+  MoveAndModifyDeclaration
+  ReorderDeclaration
+  ReformatDeclaration
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub(all) struct StructuralHunk {
+  op : PatchOpKind
+  syntax_kind : String
+  signature : String?
+  old_line : Int32?
+  new_line : Int32?
+  before_snippet : String?
+  after_snippet : String?
+  summary : String
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub(all) struct StructuralPatch {
+  language : @cst.Language
+  path_hint : String
+  base_hash : UInt64
+  modified_hash : UInt64
+  base_source : String
+  modified_source : String
+  hunks : Array[StructuralHunk]
+  config_changes : Array[@config_model.ConfigPathChange]
+}
+
+// Type aliases
+
+// Traits

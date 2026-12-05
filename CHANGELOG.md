@@ -2,6 +2,17 @@
 
 All notable changes to `MoonGraft` (`snozzz/moongraft`) are documented in this file.
 
+## [0.3.0] - 2026-12-05
+
+### Added
+- **Strict Configuration Semantic Model & 3-Way Conservation Gate (`src/config_model`)**: Full-specification TOML 1.0 parser (`[table]` vs `[[aot]]` vs contextual `[aot.sub]`, super-table vs dotted-key vs sealed inline-table immutability, single-line no-trailing-comma inline tables, canonical bare/quoted keys), YAML 1.2 parser (multi-document `---`/`...` streams, chomping/indented block scalars `|`/`>`/`|2`/`|-`/`|+`, flow collections, `&anchor`/`*alias`/`<<` merge keys, strict duplicate-key & tab-indent rejection), JSON/JSONC strict parser, `semantic_config_diff`, and mathematical `verify_3way_config_conservation`.
+- **Structural AST & Config Patch + 3-Way Cherry-Pick Engine (`src/patch`)**: Added `extract_patch`, `apply_patch`, and `cherry_pick` APIs and CLI subcommands (`cherry-pick`, `validate-config`, `config-diff`) for porting declarations and config path deltas across diverged/reordered branches.
+- **1,000-Trial Differential & Conservation Fuzzer (`scripts/verify_harness.py`)**: Expanded verification suite to 24 corpus scenarios (`18/18` clean + `6/6` conflicts) and 1,000 randomized adversarial trials verified against Python `tomllib`, `PyYAML` (`StrictYamlLoader`), `json`, and `moon check`.
+
+### Fixed
+- **TOML 1.0 Merge Soundness (`src/lang/toml_cst.mbt`, `src/merger`)**: Eliminated trailing commas in merged TOML inline tables, pinned root preamble keys ahead of uppercase `[Section]` headers, nested contextual `[aot.sub]` subtables under their owning `[[aot]]` entry, and enforced explicit conflict markers whenever cross-form TOML edits (`serde = "1.0"` vs `[dependencies.serde]`, `server.host` vs `[server]`, sealed inline tables) violate TOML 1.0—even when line `diff3` would emit 0 conflicts.
+- **YAML 1.2 Modification Conservation (`src/lang/yaml_cst.mbt`, `src/cst`, `src/merger`)**: Preserved exact whitespace/indentation in `StringLiteral` structural hashes for block scalars, split multi-document `---` YAML streams into distinct `ModuleBlock` documents, canonicalized quoted/unquoted mapping keys, normalized mixed 2/4-space sibling indentation, supported empty mapping headers (`config:\n`) populated on both branches, and disabled unsafe sub-line token splicing on config scalars (`app:v2` vs `worker:v1`).
+
 ## [0.2.0] - 2026-11-26
 
 ### Added

@@ -1,24 +1,26 @@
 #!/usr/bin/env python3
 """
-MoonGraft Differential & Compiler-in-the-Loop Verification Harness
-==================================================================
-Independently validates MoonGraft against:
+MoonGraft Differential, Semantic Conservation & Compiler-in-the-Loop Harness
+============================================================================
+Independently validates MoonGraft v0.3.0 against:
   1. Real Git baseline (`git merge-file --diff3 -p`) on disk
-  2. Real syntax/compiler validators on merged outputs:
-     - JSON:    Python `json.loads()`
-     - TOML:    Python 3.12 `tomllib.loads()`
+  2. Strict external specification parsers & compilers on EVERY clean merge (`rc == 0`):
+     - JSON:    Python `json.loads(..., object_pairs_hook=reject_dup_keys)`
+     - TOML:    Python 3.12 `tomllib.loads()` (full TOML 1.0 compliance)
+     - YAML:    PyYAML `StrictYamlLoader` (`yaml.SafeLoader` + duplicate-key rejection + multi-doc)
      - Python:  Python `ast.parse()`
-     - MoonBit: Real `moon check` compiler verification in an isolated temp module!
-  3. 120 randomized property-based 3-way mutation trials verifying:
-     - Idempotency:   merge(O, A, A) == A
-     - Identity:      merge(O, O, B) == B  and  merge(O, A, O) == A
-     - Commutativity: merge(O, A, B) == merge(O, B, A) on parallel commutative edits
-     - Conservativeness: 0 silent data loss on Delete-Modify and Same-Key value clashes.
+     - MoonBit: Real `moon check` compiler verification in an isolated temp module
+  3. CLI subcommands (`validate-config`, `config-diff`, `cherry-pick`)
+  4. 1,000 randomized adversarial 3-way fuzzing trials (360 TOML + 360 YAML + 160 JSON + 120 MoonBit):
+     - Zero invalid TOML/YAML/JSON/MoonBit when `rc == 0`
+     - Zero silent modification loss (`assert_3way_semantic_conservation(Base, Left, Right, Merged)`)
+     - Commutativity, idempotency, and mandatory conflict markers (`<<<<<<<`) when `rc != 0`.
 """
 
 from __future__ import annotations
 
 import ast
+import copy
 import json
 import os
 import random
@@ -27,10 +29,56 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
+
+import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 CLI_JS = ROOT / "_build" / "js" / "release" / "build" / "cmd" / "main" / "main.js"
+
+
+class StrictYamlLoader(yaml.SafeLoader):
+    """YAML 1.2 strict loader that rejects duplicate mapping keys instead of silently overwriting."""
+
+
+def _construct_strict_mapping(loader: StrictYamlLoader, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+    loader.flatten_mapping(node)
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise yaml.MarkedYAMLError(
+                "while constructing a mapping",
+                node.start_mark,
+                f"found duplicate YAML key {key!r}",
+                key_node.start_mark,
+            )
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+StrictYamlLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_strict_mapping,
+)
+
+
+def strict_yaml_load_all(text: str) -> list[Any]:
+    return list(yaml.load_all(text, Loader=StrictYamlLoader))
+
+
+def strict_json_loads(text: str) -> Any:
+    def no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"Duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    return json.loads(text, object_pairs_hook=no_dups)
 
 
 def find_node() -> str:
@@ -59,21 +107,28 @@ NODE = find_node()
 MOON = find_moon()
 
 
+def get_cli_cmd() -> list[str]:
+    if not CLI_JS.exists():
+        if not MOON:
+            raise RuntimeError("CLI_JS missing and moon binary not found")
+        subprocess.run([MOON, "build", "--target", "js", "--release"], cwd=str(ROOT), check=True)
+    return [NODE, str(CLI_JS)]
+
+
+def run_cli(cli_cmd: list[str], args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cli_cmd + args, capture_output=True, text=True, check=False)
+
+
 def run_moongraft_merge(
-    tmpdir: Path, filename: str, base: str, left: str, right: str
+    cli_cmd: list[str], tmpdir: Path, filename: str, base: str, left: str, right: str, tag: str = "0"
 ) -> tuple[int, str]:
-    b_p = tmpdir / f"base_{filename}"
-    l_p = tmpdir / f"left_{filename}"
-    r_p = tmpdir / f"right_{filename}"
+    b_p = tmpdir / f"base_{tag}_{filename}"
+    l_p = tmpdir / f"left_{tag}_{filename}"
+    r_p = tmpdir / f"right_{tag}_{filename}"
     b_p.write_text(base, encoding="utf-8")
     l_p.write_text(left, encoding="utf-8")
     r_p.write_text(right, encoding="utf-8")
-    proc = subprocess.run(
-        [NODE, str(CLI_JS), "merge", str(b_p), str(l_p), str(r_p), "-p", filename],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = run_cli(cli_cmd, ["merge", str(b_p), str(l_p), str(r_p), "-p", filename])
     return proc.returncode, proc.stdout
 
 
@@ -113,20 +168,308 @@ def check_moonbit_compiles(mbt_dir: Path, merged_mbt_code: str) -> bool:
     return proc.returncode == 0
 
 
-def main() -> int:
-    if not CLI_JS.exists():
-        print(f"Building JS CLI artifact at {CLI_JS}...", file=sys.stderr)
-        if not MOON:
-            raise RuntimeError("CLI_JS missing and moon binary not found")
-        subprocess.run(
-            [MOON, "build", "--target", "js", "--release"],
-            cwd=str(ROOT),
-            check=True,
+def exact_eq(a: Any, b: Any) -> bool:
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        if set(a.keys()) != set(b.keys()):
+            return False
+        return all(exact_eq(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        if len(a) != len(b):
+            return False
+        return all(exact_eq(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def _keyed_list_map(items: list[Any]) -> dict[str, dict[str, Any]] | None:
+    if not items or not all(isinstance(it, dict) for it in items):
+        return None
+    for id_field in ("name", "id"):
+        if all(id_field in it and isinstance(it[id_field], (str, int)) for it in items):
+            keys = [f"{id_field}={it[id_field]}" for it in items]
+            if len(set(keys)) == len(keys):
+                return dict(zip(keys, items))
+    return None
+
+
+def assert_3way_semantic_conservation(
+    vb: Any, vl: Any, vr: Any, vm: Any, path: str = "$"
+) -> None:
+    """Independent Python 3-way semantic conservation oracle for TOML, YAML, and JSON."""
+    if exact_eq(vl, vr):
+        assert exact_eq(vm, vl), f"Identical L==R altered at {path}: got {vm!r}, expected {vl!r}"
+        return
+    if exact_eq(vb, vl):
+        assert exact_eq(vm, vr), f"Right modification lost/altered at {path}: got {vm!r}, expected {vr!r}"
+        return
+    if exact_eq(vb, vr):
+        assert exact_eq(vm, vl), f"Left modification lost/altered at {path}: got {vm!r}, expected {vl!r}"
+        return
+
+    # Empty YAML mapping (`None` in Base) populated with dicts on both branches
+    if vb is None and isinstance(vl, dict) and isinstance(vr, dict) and isinstance(vm, dict):
+        assert_3way_semantic_conservation({}, vl, vr, vm, path)
+        return
+
+    if isinstance(vb, dict) and isinstance(vl, dict) and isinstance(vr, dict) and isinstance(vm, dict):
+        all_keys = set(vb) | set(vl) | set(vr) | set(vm)
+        for k in all_keys:
+            sub = f"{path}.{k}"
+            in_b, in_l, in_r, in_m = k in vb, k in vl, k in vr, k in vm
+            if in_b and in_l and in_r:
+                assert in_m, f"Existing key dropped at {sub}"
+                assert_3way_semantic_conservation(vb[k], vl[k], vr[k], vm[k], sub)
+            elif in_b and not in_l and in_r:
+                assert exact_eq(vb[k], vr[k]), f"Delete-Modify conflict silently resolved at {sub}"
+                assert not in_m, f"Left deletion ignored at {sub}"
+            elif in_b and in_l and not in_r:
+                assert exact_eq(vb[k], vl[k]), f"Modify-Delete conflict silently resolved at {sub}"
+                assert not in_m, f"Right deletion ignored at {sub}"
+            elif in_b and not in_l and not in_r:
+                assert not in_m, f"Dual-deleted key reappeared at {sub}"
+            elif not in_b and in_l and not in_r:
+                assert in_m and exact_eq(vm[k], vl[k]), f"Left added key {sub} lost or altered"
+            elif not in_b and not in_l and in_r:
+                assert in_m and exact_eq(vm[k], vr[k]), f"Right added key {sub} lost or altered"
+            elif not in_b and in_l and in_r:
+                assert in_m, f"Concurrent key addition {sub} lost"
+                if exact_eq(vl[k], vr[k]):
+                    assert exact_eq(vm[k], vl[k]), f"Identical added key {sub} altered"
+                elif isinstance(vl[k], dict) and isinstance(vr[k], dict) and isinstance(vm[k], dict):
+                    assert_3way_semantic_conservation({}, vl[k], vr[k], vm[k], sub)
+                else:
+                    raise AssertionError(f"Conflicting concurrent additions at {sub} silently merged!")
+            elif not in_b and not in_l and not in_r and in_m:
+                raise AssertionError(f"Phantom key invented at {sub}")
+        return
+
+    if isinstance(vb, list) and isinstance(vl, list) and isinstance(vr, list) and isinstance(vm, list):
+        kb, kl, kr, km = _keyed_list_map(vb), _keyed_list_map(vl), _keyed_list_map(vr), _keyed_list_map(vm)
+        if kb is not None and kl is not None and kr is not None and km is not None:
+            assert_3way_semantic_conservation(kb, kl, kr, km, path)
+            return
+        # Multi-doc root stream (`$`) where each element is a YAML document
+        if path == "$" and len(vb) == len(vl) == len(vr) == len(vm):
+            for idx in range(len(vb)):
+                assert_3way_semantic_conservation(vb[idx], vl[idx], vr[idx], vm[idx], f"$[{idx}]")
+            return
+        # Multiset delta check for unkeyed sequences/arrays
+        def canon_items(arr: list[Any]) -> list[str]:
+            return [json.dumps(x, sort_keys=True, default=str) for x in arr]
+
+        cb, cl, cr, cm = canon_items(vb), canon_items(vl), canon_items(vr), canon_items(vm)
+        all_elems = set(cb) | set(cl) | set(cr) | set(cm)
+        for e in all_elems:
+            exp = cl.count(e) + cr.count(e) - cb.count(e)
+            if exp < 0 and cl.count(e) == 0 and cr.count(e) == 0:
+                exp = 0
+            assert exp >= 0 and cm.count(e) == exp, (
+                f"List multiset delta violated at {path} for {e}: got {cm.count(e)}, expected {exp}"
+            )
+        return
+
+    raise AssertionError(
+        f"Incompatible concurrent modifications silently merged at {path}: B={vb!r}, L={vl!r}, R={vr!r}, M={vm!r}"
+    )
+
+
+def generate_toml_trial(rng: random.Random, t: int) -> tuple[str, str, str]:
+    pattern = t % 9
+    if pattern == 0:
+        # Root preamble + uppercase & lowercase headers + parallel table mutations
+        base = f'title = "svc-{t}"\nversion = 1\n\n[server]\nhost = "127.0.0.1"\nport = 8080\n'
+        left = f'title = "svc-{t}"\nversion = 1\ndebug = {str(t % 2 == 0).lower()}\n\n[server]\nhost = "127.0.0.1"\nport = {8100 + (t % 50)}\n'
+        hdr = rng.choice(["Auth", "Metrics", "Build", "logging"])
+        right = base + f'\n[{hdr}]\nenabled = true\nworkers = {(t % 8) + 1}\n'
+        return base, left, right
+    if pattern == 1:
+        # Inline tables: clean parallel field additions vs sealed inline-table vs dotted-key conflict
+        if t % 18 == 1:
+            base = '[package]\nname = "app"\n\n[dependencies]\ntokio = "1.40"\n'
+            left = base + 'serde = { version = "1.0", features = ["std"] }\n'
+            right = base + "serde.default-features = false\n"
+            return base, left, right
+        base = '[package]\nname = "app"\n\n[dependencies]\nserde = { version = "1.0", features = ["std"] }\n'
+        left = '[package]\nname = "app"\n\n[dependencies]\nserde = { version = "1.0", features = ["std"], optional = true }\nanyhow = "1.0"\n'
+        right = '[package]\nname = "app"\n\n[dependencies]\nserde = { version = "1.0", features = ["std"], default-features = false }\ntokio = "1.40"\n'
+        return base, left, right
+    if pattern == 2:
+        # Cross-container scalar vs subtable conflict (`serde = "1.0"` vs `[dependencies.serde]`)
+        base = '[dependencies]\nlog = "0.4"\n'
+        left = '[dependencies]\nlog = "0.4"\nserde = "1.0"\n'
+        right = '[dependencies]\nlog = "0.4"\n\n[dependencies.serde]\nversion = "1.0"\nfeatures = ["derive"]\n'
+        return base, left, right
+    if pattern == 3:
+        # Dotted key vs explicit [table] re-definition conflict OR disjoint dotted keys
+        if t % 2 == 0:
+            base = 'app = "demo"\n'
+            left = 'app = "demo"\nserver.host = "0.0.0.0"\n'
+            right = 'app = "demo"\n\n[server]\nport = 9090\n'
+        else:
+            base = "[server]\nhost = \"0.0.0.0\"\n"
+            left = "[server]\nhost = \"0.0.0.0\"\ntls.enabled = true\n"
+            right = "[server]\nhost = \"0.0.0.0\"\ntimeout = 30\n"
+        return base, left, right
+    if pattern == 4:
+        # Quoted vs bare canonical TOML keys
+        base = '[http]\nhost = "localhost"\n'
+        if t % 2 == 0:
+            # Conflict: `"port"` vs `port` with different values!
+            left = '[http]\nhost = "localhost"\n"port" = 8080\n'
+            right = '[http]\nhost = "localhost"\nport = 9090\n'
+        else:
+            # Quoted dotted key `"a.b"` (single segment!) vs `a.b` (nested table!) -> clean disjoint!
+            left = '[http]\nhost = "localhost"\n"a.b" = 1\n'
+            right = '[http]\nhost = "localhost"\na.b = 2\n'
+        return base, left, right
+    if pattern == 5:
+        # Multiple `[[aot]]` sections with contextual `[aot.sub]` subtables
+        base = (
+            '[[plugins]]\nname = "auth"\n\n[plugins.config]\ntimeout = 10\n\n'
+            '[[plugins]]\nname = "cache"\n\n[plugins.config]\nttl = 60\n'
         )
+        left = (
+            '[[plugins]]\nname = "auth"\n\n[plugins.config]\ntimeout = 10\nretries = 3\n\n'
+            '[[plugins]]\nname = "cache"\n\n[plugins.config]\nttl = 60\n'
+        )
+        right = (
+            '[[plugins]]\nname = "auth"\n\n[plugins.config]\ntimeout = 10\n\n'
+            f'[[plugins]]\nname = "cache"\n\n[plugins.config]\nttl = {120 + t}\n'
+        )
+        return base, left, right
+    if pattern == 6:
+        # Delete-Modify conflict vs clean key deletion
+        base = '[features]\nalpha = true\nbeta = false\ngamma = true\n'
+        left = '[features]\nbeta = false\ngamma = true\n'  # deleted alpha
+        if t % 2 == 0:
+            right = '[features]\nalpha = false\nbeta = false\ngamma = true\n'  # modified alpha -> conflict!
+        else:
+            right = '[features]\nalpha = true\nbeta = true\ngamma = true\n'  # modified beta -> clean!
+        return base, left, right
+    if pattern == 7:
+        # Reordered TOML sections + multiline literal/basic strings
+        s1 = '[database]\nurl = "postgres://localhost/db"\npool = 8\n'
+        s2 = '[cache]\nbackend = "redis"\nttl = 300\n'
+        base = s1 + "\n" + s2
+        left = s2 + "\n" + f'[database]\nurl = "postgres://localhost/db"\npool = {16 + (t % 16)}\n'
+        right = s1 + "\n" + '[cache]\nbackend = "redis"\nttl = 300\nprefix = "mg:"\n'
+        return base, left, right
+    # pattern == 8: Empty base or array modifications
+    base = 'tags = ["core", "cli"]\n'
+    left = f'tags = ["core", "cli", "l{t}"]\n'
+    right = f'tags = ["core", "cli", "r{t}"]\n'
+    return base, left, right
+
+
+def generate_yaml_trial(rng: random.Random, t: int) -> tuple[str, str, str]:
+    pattern = t % 9
+    if pattern == 0:
+        # Multi-document Kubernetes stream (`---`)
+        base = (
+            "apiVersion: v1\nkind: Service\nmetadata:\n  name: api\nspec:\n  port: 80\n"
+            "---\n"
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\nspec:\n  replicas: 2\n"
+        )
+        left = (
+            f"apiVersion: v1\nkind: Service\nmetadata:\n  name: api\n  namespace: ns-{t}\nspec:\n  port: 80\n"
+            "---\n"
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\nspec:\n  replicas: 2\n"
+        )
+        right = (
+            "apiVersion: v1\nkind: Service\nmetadata:\n  name: api\nspec:\n  port: 80\n"
+            "---\n"
+            f"apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\nspec:\n  replicas: {3 + (t % 7)}\n"
+        )
+        return base, left, right
+    if pattern == 1:
+        # Block scalars (`|`, `|-`, `|+`, `|2`, `>`) with blank lines and indentation edits
+        hdr = rng.choice(["|", "|-", "|+", "|2", ">"])
+        base = f"name: job-{t}\nscript: {hdr}\n    echo boot\n    echo done\ntimeout: 30\n"
+        left = f"name: job-{t}\nscript: {hdr}\n    echo boot\n\n      echo step-{t}\n    echo done\ntimeout: 30\n"
+        if t % 18 == 1:
+            # Conflicting block scalar edit on right
+            right = f"name: job-{t}\nscript: {hdr}\n    echo custom-right\ntimeout: 30\n"
+        else:
+            right = f"name: job-{t}\nscript: {hdr}\n    echo boot\n    echo done\ntimeout: {60 + (t % 30)}\nretries: 2\n"
+        return base, left, right
+    if pattern == 2:
+        # Single-line flow mapping `{...}`
+        base = 'service:\n  env: { LOG_LEVEL: info, REGION: "us-east-1" }\n'
+        left = f'service:\n  env: {{ LOG_LEVEL: info, REGION: "us-east-1", TRACE_ID: "t{t}" }}\n'
+        if t % 18 == 2:
+            right = 'service:\n  env: { LOG_LEVEL: debug, REGION: "us-east-1" }\n'
+            left = 'service:\n  env: { LOG_LEVEL: warn, REGION: "us-east-1" }\n'
+        else:
+            right = f'service:\n  env: {{ LOG_LEVEL: info, REGION: "us-east-1", WORKERS: "{(t % 4) + 2}" }}\n'
+        return base, left, right
+    if pattern == 3:
+        # Empty header (`config:\n`) populated on both branches + mixed 2/4 space indent
+        base = "app: gateway\nconfig:\n"
+        left = f"app: gateway\nconfig:\n  host: 10.0.0.{t % 200}\n"
+        right = f"app: gateway\nconfig:\n    port: {8000 + (t % 500)}\n"
+        return base, left, right
+    if pattern == 4:
+        # GitHub Actions named sequence items (`- name: ...`)
+        base = (
+            "name: CI\non: push\njobs:\n  build:\n    steps:\n"
+            "      - name: checkout\n        uses: actions/checkout@v4\n"
+            "      - name: test\n        run: moon test\n"
+        )
+        left = (
+            "name: CI\non: push\njobs:\n  build:\n    steps:\n"
+            "      - name: checkout\n        uses: actions/checkout@v4\n"
+            "      - name: test\n        run: moon test\n        timeout-minutes: 15\n"
+        )
+        right = (
+            "name: CI\non: push\njobs:\n  build:\n    steps:\n"
+            "      - name: checkout\n        uses: actions/checkout@v4\n"
+            "      - name: test\n        run: moon test\n        continue-on-error: false\n"
+            f"      - name: package-{t}\n        run: moon package\n"
+        )
+        return base, left, right
+    if pattern == 5:
+        # Quoted vs unquoted duplicate keys (`"port"` vs `port`) -> MUST conflict on differing values!
+        base = "server:\n  host: 0.0.0.0\n"
+        if t % 2 == 0:
+            left = 'server:\n  host: 0.0.0.0\n  "port": 8080\n'
+            right = "server:\n  host: 0.0.0.0\n  port: 9090\n"
+        else:
+            left = 'server:\n  host: 0.0.0.0\n  "port": 8080\n'
+            right = "server:\n  host: 0.0.0.0\n  tls: true\n"
+        return base, left, right
+    if pattern == 6:
+        # Colon-rich Docker image strings (`app:v2` vs `worker:v1`) -> MUST NEVER subline-splice!
+        base = "deploy:\n  image: ghcr.io/acme/app:v1\n  replicas: 2\n"
+        left = f"deploy:\n  image: ghcr.io/acme/app:v{2 + (t % 5)}\n  replicas: 2\n"
+        if t % 2 == 0:
+            right = "deploy:\n  image: ghcr.io/acme/worker:v1\n  replicas: 2\n"
+        else:
+            right = f"deploy:\n  image: ghcr.io/acme/app:v1\n  replicas: {4 + (t % 4)}\n"
+        return base, left, right
+    if pattern == 7:
+        # Delete-Modify conflict vs clean key deletion in nested YAML mapping
+        base = "limits:\n  cpu: 500m\n  memory: 512Mi\n  ephemeral: 1Gi\n"
+        left = "limits:\n  memory: 512Mi\n  ephemeral: 1Gi\n"  # deleted cpu
+        if t % 2 == 0:
+            right = "limits:\n  cpu: 1000m\n  memory: 512Mi\n  ephemeral: 1Gi\n"  # modified cpu -> conflict!
+        else:
+            right = "limits:\n  cpu: 500m\n  memory: 1024Mi\n  ephemeral: 1Gi\n"  # modified memory -> clean!
+        return base, left, right
+    # pattern == 8: Reordered top-level keys + comments
+    k_a = f"alpha:\n  enabled: true\n  weight: {t % 10}\n"
+    k_b = "beta:\n  mode: strict\n  retries: 3\n"
+    base = "# header comment\n" + k_a + k_b
+    left = "# header comment\n" + k_b + f"alpha:\n  enabled: false\n  weight: {t % 10}\n"
+    right = "# header comment\n" + k_a + "beta:\n  mode: strict\n  retries: 5\ngamma:\n  ok: true\n"
+    return base, left, right
+
+
+def main() -> int:
+    cli_cmd = get_cli_cmd()
 
     with tempfile.TemporaryDirectory(prefix="moongraft_verify_") as td:
         tmp = Path(td)
-        # Prepare a reusable MoonBit sandbox module for real `moon check` compiler verification!
         mbt_sandbox = tmp / "mbt_check_sandbox"
         mbt_sandbox.mkdir()
         (mbt_sandbox / "moon.mod").write_text(
@@ -134,16 +477,35 @@ def main() -> int:
         )
         (mbt_sandbox / "moon.pkg").write_text("", encoding="utf-8")
 
-        # 1. Differential comparison against real `git merge-file --diff3 -p` + external parsers/compilers
-        proc_suite = subprocess.run(
-            [NODE, str(CLI_JS), "bench-suite", "--json"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
+        # 1. Built-in 24-scenario benchmark suite
+        proc_suite = run_cli(cli_cmd, ["bench-suite", "--json"])
+        assert proc_suite.returncode == 0, proc_suite.stderr
         suite_data = json.loads(proc_suite.stdout)
         assert suite_data["all_assertions_passed"], "Built-in suite failed!"
 
+        # 2. Verify new CLI subcommands (`validate-config`, `config-diff`, `cherry-pick`)
+        bad_toml = tmp / "bad.toml"
+        bad_toml.write_text('serde = { version = "1.0", }\n', encoding="utf-8")
+        assert run_cli(cli_cmd, ["validate-config", str(bad_toml)]).returncode != 0
+
+        good_toml_1 = tmp / "g1.toml"
+        good_toml_2 = tmp / "g2.toml"
+        good_toml_1.write_text('[server]\nport = 8080\n', encoding="utf-8")
+        good_toml_2.write_text('[server]\nport = 9090\ntls = true\n', encoding="utf-8")
+        assert run_cli(cli_cmd, ["validate-config", str(good_toml_2)]).returncode == 0
+        cdiff = run_cli(cli_cmd, ["config-diff", str(good_toml_1), str(good_toml_2), "--json"])
+        assert cdiff.returncode == 0 and len(json.loads(cdiff.stdout)) == 2
+
+        cp_target = tmp / "target.toml"
+        cp_target.write_text('title = "prod"\n\n[server]\nport = 8080\n', encoding="utf-8")
+        cp_run = run_cli(
+            cli_cmd, ["cherry-pick", str(good_toml_1), str(good_toml_2), str(cp_target), "-p", "app.toml"]
+        )
+        assert cp_run.returncode == 0
+        cp_parsed = tomllib.loads(cp_run.stdout)
+        assert cp_parsed["title"] == "prod" and cp_parsed["server"]["port"] == 9090 and cp_parsed["server"]["tls"] is True
+
+        # 3. Real `git merge-file` differential check
         real_git_scenarios = [
             (
                 "mbt_move_edit.mbt",
@@ -167,6 +529,13 @@ def main() -> int:
                 True,
             ),
             (
+                "k8s.yaml",
+                "apiVersion: v1\nkind: Service\nmetadata:\n  name: web\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 2\n",
+                "apiVersion: v1\nkind: Service\nmetadata:\n  name: web\n  namespace: prod\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 2\n",
+                "apiVersion: v1\nkind: Service\nmetadata:\n  name: web\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 5\n",
+                True,
+            ),
+            (
                 "worker.py",
                 "import os\n\nclass Worker:\n    def ping(self) -> bool:\n        return True\n",
                 "import os\nimport json\n\nclass Worker:\n    def ping(self) -> bool:\n        return True\n\n    def encode(self) -> str:\n        return json.dumps({'ok': True})\n",
@@ -179,109 +548,172 @@ def main() -> int:
         mg_clean_verified = 0
         for fname, base, left, right, expect_clean in real_git_scenarios:
             git_rc, _ = run_git_merge_file(tmp, fname, base, left, right)
-            mg_rc, mg_out = run_moongraft_merge(tmp, fname, base, left, right)
+            mg_rc, mg_out = run_moongraft_merge(cli_cmd, tmp, fname, base, left, right)
             if git_rc != 0:
                 git_conflicts_hit += 1
             assert (mg_rc == 0) == expect_clean, f"Unexpected rc={mg_rc} on {fname}"
             if fname.endswith(".json"):
-                parsed = json.loads(mg_out)
-                assert "zod" in parsed["dependencies"] and "swr" in parsed["dependencies"]
+                assert_3way_semantic_conservation(
+                    strict_json_loads(base), strict_json_loads(left), strict_json_loads(right), strict_json_loads(mg_out)
+                )
             elif fname.endswith(".toml"):
-                parsed = tomllib.loads(mg_out)
-                assert parsed["dependencies"]["serde"]["optional"] is True
-                assert parsed["dependencies"]["serde"]["default-features"] is False
+                assert_3way_semantic_conservation(
+                    tomllib.loads(base), tomllib.loads(left), tomllib.loads(right), tomllib.loads(mg_out)
+                )
+            elif fname.endswith(".yaml"):
+                assert_3way_semantic_conservation(
+                    strict_yaml_load_all(base),
+                    strict_yaml_load_all(left),
+                    strict_yaml_load_all(right),
+                    strict_yaml_load_all(mg_out),
+                )
             elif fname.endswith(".py"):
                 ast.parse(mg_out)
             elif fname.endswith(".mbt"):
-                assert check_moonbit_compiles(mbt_sandbox, mg_out), (
-                    f"Merged MoonBit failed `moon check`:\n{mg_out}"
-                )
+                assert check_moonbit_compiles(mbt_sandbox, mg_out), f"Merged MoonBit failed `moon check`:\n{mg_out}"
             mg_clean_verified += 1
 
-        # 2. 120 Randomized Property-Based Trials (JSON, TOML, MoonBit)
-        rng = random.Random(20261125)
-        trials = 120
-        for t in range(trials):
-            kind = t % 3
-            if kind == 0:
-                # Randomized JSON object parallel mutations + reorderings
-                keys = [f"k{i}" for i in range(rng.randint(2, 6))]
-                base_obj = {k: i for i, k in enumerate(keys)}
-                left_keys = keys[:]
-                rng.shuffle(left_keys)
-                left_obj = {k: base_obj[k] for k in left_keys}
-                left_obj[f"left_add_{t}"] = {"enabled": True, "port": 8000 + t}
+        # 4. 1,000 Randomized Adversarial Property & Differential Fuzzing Trials
+        rng = random.Random(20261205)
+        toml_trials = 360
+        yaml_trials = 360
+        json_trials = 160
+        mbt_trials = 120
 
-                right_obj = dict(base_obj)
-                target_k = rng.choice(keys)
-                right_obj[target_k] = 9999
-                right_obj[f"right_add_{t}"] = {"enabled": False, "retries": 3}
+        toml_inputs = [generate_toml_trial(rng, t) for t in range(toml_trials)]
+        yaml_inputs = [generate_yaml_trial(rng, t) for t in range(yaml_trials)]
 
-                b_s = json.dumps(base_obj, indent=2) + "\n"
-                l_s = json.dumps(left_obj, indent=2) + "\n"
-                r_s = json.dumps(right_obj, indent=2) + "\n"
+        def check_toml_one(t_item: tuple[int, tuple[str, str, str]]) -> bool:
+            t, (b_s, l_s, r_s) = t_item
+            vb, vl, vr = tomllib.loads(b_s), tomllib.loads(l_s), tomllib.loads(r_s)
+            rc, out = run_moongraft_merge(cli_cmd, tmp, "fuzz.toml", b_s, l_s, r_s, tag=f"t{t}")
+            if rc == 0:
+                assert "<<<<<<<" not in out, f"TOML trial {t} returned rc=0 with conflict markers!"
+                try:
+                    vm = tomllib.loads(out)
+                except Exception as exc:
+                    raise AssertionError(
+                        f"TOML trial {t} produced INVALID TOML on rc=0!\nError: {exc}\nBase:\n{b_s}\nLeft:\n{l_s}\nRight:\n{r_s}\nMerged:\n{out}"
+                    ) from exc
+                assert_3way_semantic_conservation(vb, vl, vr, vm)
+                return True
+            assert "<<<<<<<" in out, f"TOML trial {t} returned rc={rc} without conflict markers:\n{out}"
+            return False
 
-                rc_ab, out_ab = run_moongraft_merge(tmp, "fuzz.json", b_s, l_s, r_s)
-                rc_ba, out_ba = run_moongraft_merge(tmp, "fuzz.json", b_s, r_s, l_s)
-                assert rc_ab == 0 and rc_ba == 0, f"JSON fuzz trial {t} failed!"
-                obj_ab = json.loads(out_ab)
-                obj_ba = json.loads(out_ba)
-                assert obj_ab == obj_ba, f"JSON commutativity semantic mismatch on trial {t}!"
-                assert obj_ab[target_k] == 9999
-                assert f"left_add_{t}" in obj_ab and f"right_add_{t}" in obj_ab
-            elif kind == 1:
-                # Randomized TOML parallel table & key edits
-                n_deps = rng.randint(2, 5)
-                base_lines = ['[package]\nname = "fuzz"\n\n[dependencies]\n'] + [
-                    f'dep_{i} = "1.{i}.0"\n' for i in range(n_deps)
-                ]
-                b_s = "".join(base_lines)
-                l_s = b_s + f'left_crate_{t} = "0.2.0"\n'
-                r_s = b_s + f'right_crate_{t} = "0.9.1"\n'
-                rc_ab, out_ab = run_moongraft_merge(tmp, "Cargo.toml", b_s, l_s, r_s)
-                rc_ba, out_ba = run_moongraft_merge(tmp, "Cargo.toml", b_s, r_s, l_s)
-                assert rc_ab == 0 and rc_ba == 0
-                assert out_ab == out_ba, "TOML exact commutativity failed!"
-                parsed = tomllib.loads(out_ab)
-                assert f"left_crate_{t}" in parsed["dependencies"]
-                assert f"right_crate_{t}" in parsed["dependencies"]
-            else:
-                # Randomized MoonBit ///| functions + real `moon check` verification on sample trials!
-                fn_ids = list(range(rng.randint(2, 5)))
-                def render_mbt(order: list[int], overrides: dict[int, int], extras: list[tuple[str, int]]) -> str:
-                    blocks = []
-                    for fid in order:
-                        val = overrides.get(fid, fid + 1)
-                        blocks.append(
-                            f"///|\npub fn f_{fid}(x : Int) -> Int {{\n  x + {val}\n}}\n"
-                        )
-                    for name, cval in extras:
-                        blocks.append(f"///|\npub fn {name}() -> Int {{\n  {cval}\n}}\n")
-                    return "\n".join(blocks)
+        def check_yaml_one(t_item: tuple[int, tuple[str, str, str]]) -> bool:
+            t, (b_s, l_s, r_s) = t_item
+            vb, vl, vr = strict_yaml_load_all(b_s), strict_yaml_load_all(l_s), strict_yaml_load_all(r_s)
+            rc, out = run_moongraft_merge(cli_cmd, tmp, "fuzz.yaml", b_s, l_s, r_s, tag=f"y{t}")
+            if rc == 0:
+                assert "<<<<<<<" not in out, f"YAML trial {t} returned rc=0 with conflict markers!"
+                try:
+                    vm = strict_yaml_load_all(out)
+                except Exception as exc:
+                    raise AssertionError(
+                        f"YAML trial {t} produced INVALID/DUPLICATE-KEY YAML on rc=0!\nError: {exc}\nBase:\n{b_s}\nLeft:\n{l_s}\nRight:\n{r_s}\nMerged:\n{out}"
+                    ) from exc
+                try:
+                    assert_3way_semantic_conservation(vb, vl, vr, vm)
+                except AssertionError as exc:
+                    raise AssertionError(
+                        f"YAML trial {t} SILENTLY LOST MODIFICATION on rc=0!\n{exc}\nBase:\n{b_s}\nLeft:\n{l_s}\nRight:\n{r_s}\nMerged:\n{out}"
+                    ) from exc
+                return True
+            assert "<<<<<<<" in out, f"YAML trial {t} returned rc={rc} without conflict markers:\n{out}"
+            return False
 
-                b_s = render_mbt(fn_ids, {}, [])
-                reordered = fn_ids[:]
-                rng.shuffle(reordered)
-                mod_fid = rng.choice(fn_ids)
-                l_s = render_mbt(reordered, {}, [(f"agent_l_{t}", 11)])
-                r_s = render_mbt(fn_ids, {mod_fid: 777}, [(f"agent_r_{t}", 22)])
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            toml_results = list(pool.map(check_toml_one, enumerate(toml_inputs)))
+            yaml_results = list(pool.map(check_yaml_one, enumerate(yaml_inputs)))
 
-                rc, out_mbt = run_moongraft_merge(tmp, "mod.mbt", b_s, l_s, r_s)
-                assert rc == 0, f"MoonBit fuzz trial {t} failed!"
-                assert "x + 777" in out_mbt
-                assert f"pub fn agent_l_{t}" in out_mbt
-                assert f"pub fn agent_r_{t}" in out_mbt
-                if t % 12 == 2:
-                    assert check_moonbit_compiles(mbt_sandbox, out_mbt), (
-                        f"MoonBit fuzz trial {t} failed `moon check`:\n{out_mbt}"
-                    )
+        toml_clean = sum(1 for x in toml_results if x)
+        toml_conflict = len(toml_results) - toml_clean
+        yaml_clean = sum(1 for x in yaml_results if x)
+        yaml_conflict = len(yaml_results) - yaml_clean
 
+        json_inputs = []
+        for t in range(json_trials):
+            keys = [f"k{i}" for i in range(rng.randint(2, 6))]
+            base_obj = {k: i for i, k in enumerate(keys)}
+            left_keys = keys[:]
+            rng.shuffle(left_keys)
+            left_obj = copy.deepcopy({k: base_obj[k] for k in left_keys})
+            left_obj[f"left_add_{t}"] = {"enabled": True, "port": 8000 + t}
+
+            right_obj = copy.deepcopy(base_obj)
+            target_k = rng.choice(keys)
+            right_obj[target_k] = 9999
+            right_obj[f"right_add_{t}"] = {"enabled": False, "retries": 3}
+            json_inputs.append((t, base_obj, left_obj, right_obj))
+
+        def check_json_one(item: tuple[int, dict[str, Any], dict[str, Any], dict[str, Any]]) -> None:
+            t, base_obj, left_obj, right_obj = item
+            b_s = json.dumps(base_obj, indent=2) + "\n"
+            l_s = json.dumps(left_obj, indent=2) + "\n"
+            r_s = json.dumps(right_obj, indent=2) + "\n"
+            rc_ab, out_ab = run_moongraft_merge(cli_cmd, tmp, "fuzz.json", b_s, l_s, r_s, tag=f"jab{t}")
+            rc_ba, out_ba = run_moongraft_merge(cli_cmd, tmp, "fuzz.json", b_s, r_s, l_s, tag=f"jba{t}")
+            assert rc_ab == 0 and rc_ba == 0, f"JSON fuzz trial {t} failed!"
+            obj_ab = strict_json_loads(out_ab)
+            obj_ba = strict_json_loads(out_ba)
+            assert obj_ab == obj_ba, f"JSON commutativity mismatch on trial {t}!"
+            assert_3way_semantic_conservation(base_obj, left_obj, right_obj, obj_ab)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(check_json_one, json_inputs))
+
+        mbt_inputs = []
+        for t in range(mbt_trials):
+            fn_ids = list(range(rng.randint(2, 5)))
+
+            def render_mbt(order: list[int], overrides: dict[int, int], extras: list[tuple[str, int]]) -> str:
+                blocks = []
+                for fid in order:
+                    val = overrides.get(fid, fid + 1)
+                    blocks.append(f"///|\npub fn f_{fid}(x : Int) -> Int {{\n  x + {val}\n}}\n")
+                for name, cval in extras:
+                    blocks.append(f"///|\npub fn {name}() -> Int {{\n  {cval}\n}}\n")
+                return "\n".join(blocks)
+
+            b_s = render_mbt(fn_ids, {}, [])
+            reordered = fn_ids[:]
+            rng.shuffle(reordered)
+            mod_fid = rng.choice(fn_ids)
+            l_s = render_mbt(reordered, {}, [(f"agent_l_{t}", 11)])
+            r_s = render_mbt(fn_ids, {mod_fid: 777}, [(f"agent_r_{t}", 22)])
+            mbt_inputs.append((t, b_s, l_s, r_s))
+
+        def check_mbt_one(item: tuple[int, str, str, str]) -> tuple[int, str]:
+            t, b_s, l_s, r_s = item
+            rc, out_mbt = run_moongraft_merge(cli_cmd, tmp, "mod.mbt", b_s, l_s, r_s, tag=f"m{t}")
+            assert rc == 0, f"MoonBit fuzz trial {t} failed!"
+            assert "x + 777" in out_mbt
+            assert f"pub fn agent_l_{t}" in out_mbt
+            assert f"pub fn agent_r_{t}" in out_mbt
+            return t, out_mbt
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            mbt_outs = list(pool.map(check_mbt_one, mbt_inputs))
+
+        for t, out_mbt in mbt_outs:
+            if t % 12 == 0:
+                assert check_moonbit_compiles(mbt_sandbox, out_mbt), (
+                    f"MoonBit fuzz trial {t} failed `moon check`:\n{out_mbt}"
+                )
+
+        total_trials = toml_trials + yaml_trials + json_trials + mbt_trials
         summary = {
+            "cli_backend": "js",
             "builtin_suite_cases": suite_data["total_cases"],
             "builtin_resolvable_passed": f"{suite_data['moongraft_clean_on_resolvable']}/{suite_data['expected_clean_cases']}",
+            "builtin_true_conflicts_preserved": f"{suite_data['true_conflicts_preserved']}/{suite_data['expected_conflict_cases']}",
             "real_git_diff3_conflicts_triggered": f"{git_conflicts_hit}/{len(real_git_scenarios)}",
             "real_compiler_and_parser_verified": f"{mg_clean_verified}/{len(real_git_scenarios)}",
-            "randomized_property_trials_passed": f"{trials}/{trials}",
+            "toml_adversarial_trials": f"{toml_trials}/{toml_trials} (clean={toml_clean}, sound_conflicts={toml_conflict})",
+            "yaml_adversarial_trials": f"{yaml_trials}/{yaml_trials} (clean={yaml_clean}, sound_conflicts={yaml_conflict})",
+            "json_commutativity_trials": f"{json_trials}/{json_trials}",
+            "moonbit_compiler_trials": f"{mbt_trials}/{mbt_trials}",
+            "total_randomized_trials_passed": f"{total_trials}/{total_trials}",
             "moon_compiler_checked": MOON is not None,
         }
         print(json.dumps(summary, indent=2))

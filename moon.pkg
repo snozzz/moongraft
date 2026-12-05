@@ -1,9 +1,11 @@
 import {
+  "snozzz/moongraft/src/config_model",
   "snozzz/moongraft/src/cst",
   "snozzz/moongraft/src/diff3",
   "snozzz/moongraft/src/lang",
   "snozzz/moongraft/src/matcher",
   "snozzz/moongraft/src/merger",
+  "snozzz/moongraft/src/patch",
   "snozzz/moongraft/src/refactor",
   "snozzz/moongraft/src/report",
   "snozzz/moongraft/src/solver",
