@@ -14,6 +14,50 @@ pub fn merge_sequential_containers(
     Int32,
   ),
 ) -> (@cst.CstNode, Int32) {
+  // YAML empty-header `MappingEntry` (`config:\n`) populated with nested `MappingNode` on both sides
+  if base.kind == @cst.MappingEntry &&
+    left.kind == @cst.MappingEntry &&
+    right.kind == @cst.MappingEntry &&
+    base.children.length() == 1 &&
+    left.children.length() == 2 &&
+    right.children.length() == 2 &&
+    left.children[1].kind == @cst.MappingNode &&
+    right.children[1].kind == @cst.MappingNode {
+    let (m_hdr, c1) = recurse_node(
+      base.children[0],
+      left.children[0],
+      right.children[0],
+    )
+    let empty_map = @cst.CstNode::interior(
+      id=0,
+      @cst.MappingNode,
+      [],
+      ordering=@cst.CommutativeByKey,
+    )
+    let (m_body, c2) = recurse_node(
+      empty_map,
+      left.children[1],
+      right.children[1],
+    )
+    let lead = if base.leading_trivia == left.leading_trivia {
+      right.leading_trivia
+    } else {
+      left.leading_trivia
+    }
+    return (
+      @cst.CstNode::interior(
+        id=0,
+        @cst.MappingEntry,
+        [m_hdr, m_body],
+        ordering=left.ordering,
+        signature=left.signature,
+        leading_trivia=lead,
+        trailing_trivia=left.trailing_trivia,
+      ),
+      c1 + c2,
+    )
+  }
+
   // Fast structural arity match for fixed-tuple AST nodes (`ObjectEntry`: `[key, ":", val]`,
   // `KeyValue`: `[key, "=", val]`, `FnDecl`: `[header, block]`, `MappingEntry`: `[hdr, nested]`)
   if is_fixed_tuple_node(base.kind) &&
@@ -299,6 +343,8 @@ fn is_fixed_tuple_node(kind : @cst.SyntaxKind) -> Bool {
     @cst.ObjectEntry
     | @cst.KeyValue
     | @cst.MappingEntry
+    | @cst.SequenceItem
+    | @cst.ModuleBlock
     | @cst.FnDecl
     | @cst.TestDecl
     | @cst.StructDecl

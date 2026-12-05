@@ -44,7 +44,17 @@ pub fn MergeOptions::for_language(
   style~ : @diff3.ConflictStyle = @diff3.Diff3,
   labels~ : @diff3.MergeLabels = @diff3.MergeLabels::default(),
 ) -> MergeOptions {
-  { language, style, labels, enable_subline: true, verify_syntax: true, }
+  let subline_safe = match language {
+    @cst.Json | @cst.Toml | @cst.Yaml | @cst.MoonManifest => false
+    _ => true
+  }
+  {
+    language,
+    style,
+    labels,
+    enable_subline: subline_safe,
+    verify_syntax: true,
+  }
 }
 
 ///|
