@@ -1,0 +1,78 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "snozzz/moongraft/src/config_model"
+
+import {
+  "moonbitlang/core/debug",
+  "moonbitlang/core/json",
+  "snozzz/moongraft/src/cst",
+}
+
+// Values
+pub fn canonicalize_yaml_key(String) -> Result[String, String]
+
+pub fn diff_config_values(ConfigValue, ConfigValue, prefix? : String) -> Array[ConfigPathChange]
+
+pub fn map_lookup(Array[(String, ConfigValue)], String) -> ConfigValue?
+
+pub fn parse_config_strict(String, @cst.Language) -> Result[ConfigValue, String]
+
+pub fn parse_json_strict(String, allow_jsonc? : Bool) -> Result[ConfigValue, String]
+
+pub fn parse_toml_key_segments(String) -> Result[Array[String], String]
+
+pub fn parse_toml_strict(String) -> Result[ConfigValue, String]
+
+pub fn parse_yaml_block_scalar_header(String) -> (Bool, Int32, Int32)?
+
+pub fn parse_yaml_strict(String) -> Result[ConfigValue, String]
+
+pub fn split_yaml_key_colon(String) -> (String, String)?
+
+pub fn validate_config_strict(String, @cst.Language) -> ConfigValidationReport
+
+pub fn verify_3way_config_conservation(String, String, String, String, @cst.Language) -> (Bool, Array[String])
+
+// Errors
+
+// Types and methods
+#derive(Eq, Hash, @debug.Debug, @json.ToJson)
+pub(all) enum ConfigDiffKind {
+  Added
+  Removed
+  Modified
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub(all) struct ConfigPathChange {
+  kind : ConfigDiffKind
+  path : String
+  old_value : String?
+  new_value : String?
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub(all) struct ConfigValidationReport {
+  valid : Bool
+  language : @cst.Language
+  document_count : Int32
+  errors : Array[String]
+}
+
+#derive(Eq, @debug.Debug, @json.ToJson)
+pub(all) enum ConfigValue {
+  NullVal
+  BoolVal(Bool)
+  IntVal(Int64)
+  FloatVal(String)
+  StrVal(String)
+  DateTimeVal(String)
+  ArrayVal(Array[ConfigValue])
+  MapVal(Array[(String, ConfigValue)])
+  MultiDocVal(Array[ConfigValue])
+}
+pub fn ConfigValue::canonical_repr(Self) -> String
+pub fn ConfigValue::semantic_eq(Self, Self) -> Bool
+
+// Type aliases
+
+// Traits
