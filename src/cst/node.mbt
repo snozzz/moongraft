@@ -37,7 +37,11 @@ pub fn CstNode::leaf(
     Some(sig) => hash_str(base_seed, sig)
     None => base_seed
   }
-  let structural_hash = hash_normalized_code_str(sig_hash, text)
+  let structural_hash = if kind == StringLiteral || kind == RawLine {
+    avalanche64(hash_str(sig_hash, text))
+  } else {
+    hash_normalized_code_str(sig_hash, text)
+  }
   let mut exact = hash_str(sig_hash, text)
   for t in leading_trivia {
     exact = hash_str(exact, t.text)
