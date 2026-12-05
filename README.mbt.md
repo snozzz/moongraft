@@ -28,7 +28,7 @@ moon run cmd/demo
 moon add snozzz/moongraft
 ```
 
-Import `"snozzz/moongraft"` in your `moon.pkg` and call `@moongraft.merge`, `@moongraft.solve_conflicts`, `@moongraft.structural_diff`, `@moongraft.analyze_renames`, or `@moongraft.reconcile_workspaces`. The block below is compiled and verified directly by `moon test --deny-warn`:
+Import `"snozzz/moongraft"` in your `moon.pkg` and call `@moongraft.merge`, `@moongraft.solve_conflicts`, `@moongraft.structural_diff`, `@moongraft.validate_config`, `@moongraft.semantic_config_diff`, `@moongraft.cherry_pick`, `@moongraft.analyze_renames`, or `@moongraft.reconcile_workspaces`. The blocks below are compiled and verified directly by `moon test --deny-warn`:
 
 ```mbt check
 ///|
@@ -43,6 +43,19 @@ test "readme quickstart: merge parallel package.json edits" {
   inspect(result.syntax_valid, content="true")
   assert_true(result.merged_text.contains("\"zod\": \"^3.23.8\""))
   assert_true(result.merged_text.contains("\"vite\": \"^6.0.0\""))
+}
+
+///|
+test "readme v0.3.0: strict TOML/YAML conservation & structural cherry-pick" {
+  let base = "[server]\nhost = \"127.0.0.1\"\nport = 8080\n"
+  let commit = "[server]\nhost = \"127.0.0.1\"\nport = 9090\ntls = true\n"
+  let target = "title = \"prod\"\n\n[Auth]\nenabled = true\n\n[server]\nhost = \"127.0.0.1\"\nport = 8080\n"
+
+  let picked = @moongraft.cherry_pick(base, commit, target, path="config.toml")
+  assert_true(picked.is_clean())
+  assert_true(
+    @moongraft.validate_config(picked.merged_text, path="config.toml").valid,
+  )
 }
 ```
 
@@ -69,11 +82,11 @@ flowchart LR
   L["Ours (%A)"] --> P
   R["Theirs (%B)"] --> P
   P --> M["Two-Phase GumTree +\nSignature Matcher (src/matcher)"]
-  M --> G["3-Way CST Merger &\nSeparator Weaver (src/merger)"]
+  M --> G["3-Way CST Merger &\nCherry-Pick Engine (src/merger + src/patch)"]
   P --> H["Rename & Stale Call-Site\nAnalyzer (src/refactor)"]
-  G --> V["Post-Merge Syntax &\nDuplicate-Key Gate"]
-  V -->|Valid| O["Clean Merged Source"]
-  V -->|Unsafe| F["Conservative zdiff3/diff3\nFallback (src/diff3)"]
+  G --> V["TOML 1.0 / YAML 1.2 / JSON\n3-Way Conservation Gate (src/config_model)"]
+  V -->|Valid & Conserved| O["Clean Merged Source"]
+  V -->|Unsafe or Lossy| F["Guaranteed Conflict Fallback\n(src/diff3)"]
 ```
 
 ---
@@ -82,14 +95,14 @@ flowchart LR
 
 ### 1. Accuracy vs Standard `git merge-file --diff3`
 
-Evaluated on the built-in 16-scenario multi-language corpus (`moon run cmd/demo` / `./scripts/moongraft-cli.sh bench-suite`) and verified against real `git merge-file --diff3`, Python `json` / `tomllib` / `ast`, and the `moon check` compiler (`python3 scripts/verify_harness.py`):
+Evaluated on the built-in 24-scenario multi-language corpus (`moon run cmd/demo` / `./scripts/moongraft-cli.sh bench-suite`) and verified against real `git merge-file --diff3`, Python `json` / `tomllib` / `PyYAML` (`StrictYamlLoader`) / `ast`, and the `moon check` compiler (`python3 scripts/verify_harness.py`):
 
 | Metric | Standard Line `diff3` | `MoonGraft` CST Merge |
 | :--- | :---: | :---: |
-| **Resolvable Parallel / Move-Edit Scenarios Cleanly Merged** | 1 / 15 (6.7%) | **15 / 15 (100.0%)** |
-| **True Semantic Conflicts Soundly Flagged (0 Silent Loss)** | 3 / 3 (100.0%) | **3 / 3 (100.0%)** |
-| **Merged Output Syntax & Compiler Validity (`moon check`, `json`, `tomllib`)** | N/A | **100.0%** |
-| **120 Randomized Property-Based Trials (Idempotency, Identity, Commutativity)** | — | **120 / 120 Passed** |
+| **Resolvable Parallel / Move-Edit Scenarios Cleanly Merged** | 2 / 18 (11.1%) | **18 / 18 (100.0%)** |
+| **True & Cross-Form Semantic Conflicts Soundly Flagged (0 Silent Loss)** | 6 / 6 (100.0%) | **6 / 6 (100.0%)** |
+| **Merged Output Syntax & Compiler Validity (`moon check`, `json`, `tomllib`, `PyYAML`)** | N/A | **100.0%** |
+| **1,000 Randomized Differential & 3-Way Conservation Trials** | — | **1,000 / 1,000 Passed** |
 
 ### 2. Performance (`moon bench --release`, Wasm-GC Backend)
 
@@ -129,7 +142,12 @@ cp _build/js/release/build/cmd/main/main.js web/moongraft.bundle.js
   examples/moonbit_move_edit/ours.mbt \
   examples/moonbit_move_edit/theirs.mbt
 
-# 5. Print .gitattributes and .gitconfig setup snippets
+# 5. Structural 3-way cherry-pick & strict config validation / semantic diff
+./scripts/moongraft-cli.sh cherry-pick base.toml commit.toml target.toml
+./scripts/moongraft-cli.sh validate-config Cargo.toml
+./scripts/moongraft-cli.sh config-diff old.yaml new.yaml
+
+# 6. Print .gitattributes and .gitconfig setup snippets
 ./scripts/moongraft-cli.sh setup
 ```
 
@@ -139,18 +157,20 @@ cp _build/js/release/build/cmd/main/main.js web/moongraft.bundle.js
 
 | Package | Responsibility |
 | :--- | :--- |
-| `snozzz/moongraft` | Public library facade (`merge`, `solve_conflicts`, `structural_diff`, `analyze_renames`, `reconcile_workspaces`) |
+| `snozzz/moongraft` | Public library facade (`merge`, `solve_conflicts`, `structural_diff`, `validate_config`, `semantic_config_diff`, `extract_patch`, `apply_patch`, `cherry_pick`, `analyze_renames`, `reconcile_workspaces`) |
 | `src/cst` | Lossless Red-Green CST, trivia preservation, SplitMix64/FNV-1a structural & exact Merkle hashes, `SourceMap`, S-exp |
+| `src/config_model` | Strict TOML 1.0, YAML 1.2 (multi-doc, block scalars, flow collections, anchors), and JSON/JSONC semantic parsers, path-diff engine & 3-way semantic conservation verifier |
 | `src/diff3` | Patience/Myers 3-way line `diff3`, zealous `zdiff3` wrapper hoisting, atomic-literal-safe intra-line token merge |
-| `src/lang` | Six lossless CST parsers (`MoonBit`, `moon.pkg`/`moon.mod`, `JSON/JSONC`, `TOML`, `YAML`, `TS/Python/Rust`) + syntax validator |
+| `src/lang` | Eight lossless CST language frontends (`MoonBit`, `moon.pkg`/`moon.mod`, `JSON/JSONC`, `TOML`, `YAML`, `TS/Python/Rust/Go/C++`) + syntax validator |
 | `src/matcher` | Two-phase GumTree top-down Merkle matcher, semantic signature matcher, Dice container recovery, LIS move detector |
-| `src/merger` | 3-way commutative/sequential CST merger, comma & `///|` separator weaver, post-merge soundness safety gate |
+| `src/merger` | 3-way commutative/sequential CST merger, comma & `///|` separator weaver, post-merge semantic conservation safety gate |
+| `src/patch` | Portable structural AST & configuration patch extractor (`StructuralPatch`) and 3-way `cherry_pick` engine |
 | `src/solver` | Post-facto inline `<<<<<<< / ||||||| / ======= / >>>>>>>` conflict marker parser & structural solver |
 | `src/refactor` | Cross-branch declaration rename detector (`Dice >= 65%`) & stale call-site semantic hazard analyzer |
 | `src/workspace` | Multi-agent N-way Octopus file & directory tree reconciler |
-| `src/report` | 16-scenario multi-language benchmark corpus, Markdown/JSON formatters, Git config snippet generators |
+| `src/report` | 24-scenario multi-language benchmark corpus, Markdown/JSON formatters, Git config snippet generators |
 | `cmd/demo` | Pure-MoonBit zero-FFI minimal runnable demo (`moon run cmd/demo`) |
-| `cmd/main` | Production Git merge driver CLI (`merge`, `solve`, `diff`, `inspect`, `analyze-renames`, `bench-suite`, `setup`) & Browser JS bridge |
+| `cmd/main` | Production Git merge driver CLI (`merge`, `solve`, `diff`, `cherry-pick`, `validate-config`, `config-diff`, `inspect`, `analyze-renames`, `bench-suite`, `setup`) & Browser JS bridge |
 
 ---
 

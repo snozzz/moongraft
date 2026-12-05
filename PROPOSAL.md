@@ -19,10 +19,10 @@ MoonBit 社区目前已有行级差分库、纯 MoonBit Git（`mizchi/bit`）与
 ## 三、核心功能范围、测试与文档交付
 
 1. **全保真无损红绿具体语法树（`src/cst`）**：完整保留空白、缩进、注释与 `///|` 分隔符，满足往返恒等律 `unparse(parse(s)) == s`，配备 SplitMix64 顺序无关多集结构哈希与精确哈希。
-2. **六大类语言无损解析器与健全性门禁（`src/lang`）**：原生支持 **MoonBit (`.mbt`/`.mbti`)**、**MoonBit 清单 (`moon.pkg`/`moon.mod`)**、**JSON/JSONC**、**TOML**、**YAML** 及 **TypeScript/JS、Python、Rust**。
-3. **双阶段 GumTree 匹配与三路结构化编织（`src/matcher`、`src/merger`）**：支持跨位置 **Move + Edit（移动并修改）复合消解**、JSON/`moon.pkg` 逗号自动规范化、同键新建节递归合并，以及合并后重解析语法/重复键安全回退门禁（零静默数据丢失）。
+2. **多语言无损解析器与严格配置语义守恒门禁（`src/lang`、`src/config_model`）**：原生支持 **MoonBit (`.mbt`/`.mbti`)**、**MoonBit 清单 (`moon.pkg`/`moon.mod`)**、**JSON/JSONC**、**TOML 1.0**、**YAML 1.2** 及 **TypeScript/JS、Python、Rust、Go、C/C++**；内置完整 TOML 1.0 与 YAML 1.2 严格规范校验器及三路键值语义守恒证明器，杜绝无效 TOML 输出或 YAML 修改静默丢失。
+3. **双阶段 GumTree 匹配、三路结构化编织与跨分支 AST/配置摘樱桃引擎（`src/matcher`、`src/merger`、`src/patch`）**：支持跨位置 **Move + Edit（移动并修改）复合消解**、JSON/`moon.pkg`/TOML 分隔符规范化、多文档 YAML（`---`）与块标量缩进守恒，以及 `extract_patch` / `cherry_pick` 跨分歧分支结构化补丁迁移与 `config-diff` 语义路径对比。
 4. **事后冲突求解、跨分支重命名审计与多智能体 Octopus 合并（`src/solver`、`src/refactor`、`src/workspace`）**：支持直接消解含 `<<<<<<<` 标记的冲突文件、基于词袋 Dice 相似度检测跨分支重命名悬空引用，以及 $K$ 分支并行内存工作区合并。
-5. **最小化可运行 Demo、CI 与测试验证**：提供一键运行的最小 Demo（`moon run cmd/demo`、`moon run demo.mbtx`、`./demo.sh`）、跨 Linux/macOS/Windows 三平台严格 CI（`moon check --target all --deny-warn`、`moon test --deny-warn`），以及与真实 `git merge-file` 和 `moon check` 编译器对照的 120 轮随机化差分验证套件（`scripts/verify_harness.py`）。
+5. **最小化可运行 Demo、CI 与 1,000 轮差分模糊验证**：提供一键运行的最小 Demo（`moon run cmd/demo`、`moon run demo.mbtx`、`./demo.sh`）、跨 Linux/macOS/Windows 三平台严格 CI（`moon check --target all --deny-warn`、`moon test --deny-warn`），以及与真实 `git merge-file`、`tomllib`、`PyYAML` 和 `moon check` 编译器对照的 **1,000 轮随机化差分与语义守恒验证套件**（`scripts/verify_harness.py`）。
 
 ## 四、参考与移植合规说明
 
