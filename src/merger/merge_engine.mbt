@@ -99,22 +99,34 @@ pub fn merge_3way(
   let left_cst = @lang.parse_cst(left_text, options.language)
   let right_cst = @lang.parse_cst(right_text, options.language)
 
+  let input_strict_invalid = match options.language {
+    @cst.Json | @cst.Toml | @cst.Yaml =>
+      !@config_model.validate_config_strict(base_text, options.language).valid ||
+      !@config_model.validate_config_strict(left_text, options.language).valid ||
+      !@config_model.validate_config_strict(right_text, options.language).valid
+    _ => false
+  }
+
   // If any input already has severe syntax errors before merging, fall back conservatively to `diff3`
-  if base_cst.has_error || left_cst.has_error || right_cst.has_error {
+  if base_cst.has_error ||
+    left_cst.has_error ||
+    right_cst.has_error ||
+    input_strict_invalid {
     events.push({
       kind: SafetyFallbackToDiff3,
       target: "file",
       detail: "Input revision contained syntax errors; used conservative line diff3",
     })
-    return {
-      merged_text: baseline_d3.text,
-      conflict_count: baseline_d3.conflict_count,
-      line_diff3_conflicts: line_conflicts,
-      language: options.language,
-      syntax_valid: false,
-      safety_fallback_used: true,
+    return safe_fallback_result(
+      base_text,
+      left_text,
+      right_text,
+      baseline_d3.text,
+      baseline_d3.conflict_count,
+      line_conflicts,
+      options,
       events,
-    }
+    )
   }
 
   let (merged_cst, cst_conflicts) = merge_cst_node(
@@ -123,24 +135,39 @@ pub fn merge_3way(
   let merged_text = merged_cst.unparse()
 
   if cst_conflicts == 0 && options.verify_syntax {
-    let (ok, issues) = @lang.verify_well_formed(merged_text, options.language)
-    if !ok {
+    let (ok_wf, wf_issues) = @lang.verify_well_formed(
+      merged_text,
+      options.language,
+    )
+    let (ok_cons, cons_issues) = @config_model.verify_3way_config_conservation(
+      base_text,
+      left_text,
+      right_text,
+      merged_text,
+      options.language,
+    )
+    if !ok_wf || !ok_cons {
+      let all_issues = wf_issues.copy()
+      for ci in cons_issues {
+        all_issues.push(ci)
+      }
       events.push({
         kind: SafetyFallbackToDiff3,
         target: "post-merge-verifier",
-        detail: "Post-merge soundness check rejected candidate (" +
-        issues.join("; ") +
-        "); fell back to line diff3",
+        detail: "Post-merge soundness/conservation gate rejected candidate (" +
+        all_issues.join("; ") +
+        "); fell back conservatively",
       })
-      return {
-        merged_text: baseline_d3.text,
-        conflict_count: baseline_d3.conflict_count,
-        line_diff3_conflicts: line_conflicts,
-        language: options.language,
-        syntax_valid: false,
-        safety_fallback_used: true,
+      return safe_fallback_result(
+        base_text,
+        left_text,
+        right_text,
+        baseline_d3.text,
+        baseline_d3.conflict_count,
+        line_conflicts,
+        options,
         events,
-      }
+      )
     }
     return {
       merged_text,
@@ -192,10 +219,14 @@ pub fn merge_cst_node(
     return (left, 0)
   }
 
-  // Interior container merge
-  if !base.is_leaf() &&
-    !left.is_leaf() &&
-    !right.is_leaf() &&
+  // Interior container merge (including initially-empty or emptied containers where `text == ""`)
+  let is_container_or_empty = fn(n : @cst.CstNode) -> Bool {
+    !n.is_leaf() || n.text.is_empty()
+  }
+  if is_container_or_empty(base) &&
+    is_container_or_empty(left) &&
+    is_container_or_empty(right) &&
+    (!base.is_leaf() || !left.is_leaf() || !right.is_leaf()) &&
     left.kind == right.kind &&
     base.kind == left.kind {
     let recurse = fn(
@@ -205,7 +236,14 @@ pub fn merge_cst_node(
     ) -> (@cst.CstNode, Int32) {
       merge_cst_node(b, l, r, options, events)
     }
-    match left.ordering {
+    let ord = if !left.is_leaf() {
+      left.ordering
+    } else if !right.is_leaf() {
+      right.ordering
+    } else {
+      base.ordering
+    }
+    match ord {
       @cst.CommutativeByKey | @cst.CommutativeBlocks =>
         return merge_commutative_containers(
           base, left, right, options, events, recurse,
@@ -271,4 +309,66 @@ pub fn merge_files_content(
   let lang = @lang.detect_language(path, content=left_text)
   let opts = MergeOptions::for_language(lang, style~, labels~)
   merge_3way(base_text, left_text, right_text, opts)
+}
+
+///|
+/// Produce a sound fallback `MergeResult` when CST merging is rejected:
+/// - If line `diff3` already flagged conflicts (`baseline_d3.conflict_count > 0`), return `baseline_d3`.
+/// - If line `diff3` produced 0 conflicts (non-overlapping lines), verify whether `baseline_d3.text`
+///   is itself valid & semantically sound! If NOT (e.g. `serde = "1.0"` at top vs `[dependencies.serde]`
+///   at bottom, or `"port": 80` vs `port: 90`), synthesize an explicit conflict hunk so `conflict_count >= 1`
+///   and `MoonGraft` NEVER reports clean success on invalid or lossy output!
+fn safe_fallback_result(
+  base_text : String,
+  left_text : String,
+  right_text : String,
+  d3_text : String,
+  d3_conflicts : Int32,
+  line_conflicts : Int32,
+  options : MergeOptions,
+  events : Array[ResolutionEvent],
+) -> MergeResult {
+  if d3_conflicts > 0 {
+    return {
+      merged_text: d3_text,
+      conflict_count: d3_conflicts,
+      line_diff3_conflicts: line_conflicts,
+      language: options.language,
+      syntax_valid: false,
+      safety_fallback_used: true,
+      events,
+    }
+  }
+  let (d3_wf, _) = @lang.verify_well_formed(d3_text, options.language)
+  let (d3_cons, _) = @config_model.verify_3way_config_conservation(
+    base_text,
+    left_text,
+    right_text,
+    d3_text,
+    options.language,
+  )
+  if d3_wf && d3_cons {
+    return {
+      merged_text: d3_text,
+      conflict_count: 0,
+      line_diff3_conflicts: line_conflicts,
+      language: options.language,
+      syntax_valid: true,
+      safety_fallback_used: true,
+      events,
+    }
+  }
+  // Synthesize explicit semantic conflict block because even line diff3 produced invalid/lossy config!
+  let (cnode, cc) = make_conflict_node(
+    base_text, left_text, right_text, options,
+  )
+  {
+    merged_text: cnode.unparse(),
+    conflict_count: cc,
+    line_diff3_conflicts: line_conflicts,
+    language: options.language,
+    syntax_valid: false,
+    safety_fallback_used: true,
+    events,
+  }
 }

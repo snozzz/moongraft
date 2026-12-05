@@ -1,4 +1,5 @@
 import {
   "moonbitlang/core/hashmap",
+  "snozzz/moongraft/src/config_model",
   "snozzz/moongraft/src/cst",
 }

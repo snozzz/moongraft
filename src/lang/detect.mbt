@@ -145,6 +145,17 @@ pub fn verify_well_formed(
   for d in dups {
     issues.push("Duplicate semantic key/declaration: " + d)
   }
+  match lang {
+    @cst.Json | @cst.Toml | @cst.Yaml => {
+      let strict_rep = @config_model.validate_config_strict(source, lang)
+      if !strict_rep.valid {
+        for err in strict_rep.errors {
+          issues.push(err)
+        }
+      }
+    }
+    _ => ()
+  }
   (issues.is_empty(), issues)
 }
 

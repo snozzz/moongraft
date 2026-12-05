@@ -3,8 +3,11 @@
 priv struct YamlLine {
   raw : String
   indent : Int32
+  has_tab_indent : Bool
   trimmed : String
   is_blank_or_comment : Bool
+  is_doc_start : Bool
+  is_doc_end : Bool
 }
 
 ///|
@@ -14,50 +17,209 @@ fn split_yaml_lines(source : String) -> Array[YamlLine] {
   while !sc.is_eof() {
     let raw = sc.consume_to_eol(include_newline=true)
     let mut indent = 0
+    let mut has_tab_indent = false
     for ch in raw {
       if ch == ' ' {
         indent += 1
       } else if ch == '\t' {
+        has_tab_indent = true
         indent += 2
       } else {
         break
       }
     }
     let trimmed = raw.trim().to_owned()
-    let is_blank_or_comment = trimmed.is_empty() ||
-      trimmed.has_prefix("#") ||
-      trimmed == "---" ||
-      trimmed == "..."
-    out.push({ raw, indent, trimmed, is_blank_or_comment, })
+    let is_doc_start = indent == 0 &&
+      (
+        trimmed == "---" ||
+        trimmed.has_prefix("--- ") ||
+        trimmed.has_prefix("---\t") ||
+        trimmed.has_prefix("---#")
+      )
+    let is_doc_end = indent == 0 &&
+      (
+        trimmed == "..." ||
+        trimmed.has_prefix("... ") ||
+        trimmed.has_prefix("...\t") ||
+        trimmed.has_prefix("...#")
+      )
+    let is_blank_or_comment = trimmed.is_empty() || trimmed.has_prefix("#")
+    out.push({
+      raw,
+      indent,
+      has_tab_indent,
+      trimmed,
+      is_blank_or_comment,
+      is_doc_start,
+      is_doc_end,
+    })
   }
   out
 }
 
 ///|
-/// Lossless indentation-aware YAML CST parser supporting nested block mappings
-/// (`CommutativeByKey`), sequences (`- name: ...` / `- id: ...` keyed items!),
-/// block scalars (`|`, `>`), and preserved `#` comments.
+/// Lossless indentation-aware YAML 1.2 CST parser supporting:
+/// - Multi-document YAML streams (`---` / `...` document boundaries preserved as distinct `ModuleBlock`s!)
+/// - Canonicalized mapping keys (`"port"` == `'port'` == `port`)
+/// - Block scalars (`|`, `>`, `|-`, `|+`, `|2`, `| # comment`) with exact whitespace/newline conservation
+/// - Structured sequence-of-mappings (`- name: ...\n  run: ...`) and flow collections (`{ ... }`, `[ ... ]`).
 pub fn parse_yaml_cst(source : String) -> @cst.CstNode {
   let ids = IdGen::new()
   if source.is_empty() {
     return @cst.CstNode::leaf(id=ids.alloc(), @cst.SourceFile, "")
   }
   let lines = split_yaml_lines(source)
-  let (block_node, next_idx) = parse_yaml_block(lines, 0, -1, ids)
-  let children : Array[@cst.CstNode] = [block_node]
-  if next_idx < lines.length() {
-    let rem_buf = StringBuilder()
-    for i = next_idx; i < lines.length(); i = i + 1 {
-      rem_buf.write_string(lines[i].raw)
+  let has_doc_markers = lines
+    .iter()
+    .any(fn(l) { l.is_doc_start || l.is_doc_end })
+
+  if !has_doc_markers {
+    let (block_node, next_idx) = parse_yaml_block(lines, 0, -1, ids)
+    let children : Array[@cst.CstNode] = [block_node]
+    if next_idx < lines.length() {
+      let rem_buf = StringBuilder()
+      let mut has_non_triv = false
+      for i = next_idx; i < lines.length(); i = i + 1 {
+        if !lines[i].is_blank_or_comment {
+          has_non_triv = true
+        }
+        rem_buf.write_string(lines[i].raw)
+      }
+      children.push(
+        @cst.CstNode::leaf(
+          id=ids.alloc(),
+          if has_non_triv {
+            @cst.ErrorFragment
+          } else {
+            @cst.RawLine
+          },
+          rem_buf.to_string(),
+          has_error=has_non_triv,
+        ),
+      )
     }
-    children.push(
-      @cst.CstNode::leaf(id=ids.alloc(), @cst.RawLine, rem_buf.to_string()),
+    let root = @cst.CstNode::interior(
+      id=ids.alloc(),
+      @cst.SourceFile,
+      children,
+      span=@cst.ByteSpan::new(0, source.length()),
     )
+    let (reindexed, _) = @cst.reindex_tree(root)
+    return reindexed
   }
+
+  // Multi-document YAML stream: split cleanly at column-0 `---` / `...` boundaries!
+  let doc_nodes : Array[@cst.CstNode] = []
+  let n = lines.length()
+  let mut idx = 0
+  let mut doc_idx = 0
+
+  while idx < n {
+    let doc_children : Array[@cst.CstNode] = []
+    // Collect any leading blank/comment lines before `---`
+    let pre_triv : Array[@cst.Trivia] = []
+    while idx < n && lines[idx].is_blank_or_comment {
+      let kind = if lines[idx].trimmed.has_prefix("#") {
+        @cst.LineComment
+      } else {
+        @cst.Whitespace
+      }
+      pre_triv.push(@cst.Trivia::new(kind, lines[idx].raw))
+      idx += 1
+    }
+    if idx >= n {
+      if !pre_triv.is_empty() {
+        doc_nodes.push(
+          @cst.CstNode::leaf(
+            id=ids.alloc(),
+            @cst.RawLine,
+            "",
+            leading_trivia=pre_triv,
+          ),
+        )
+      }
+      break
+    }
+
+    if lines[idx].is_doc_start {
+      doc_children.push(
+        @cst.CstNode::leaf(
+          id=ids.alloc(),
+          @cst.Keyword,
+          lines[idx].raw,
+          leading_trivia=pre_triv,
+        ),
+      )
+      idx += 1
+    }
+
+    // Slice lines up to next `---` or `...`
+    let seg_lines : Array[YamlLine] = []
+    while idx < n && !lines[idx].is_doc_start && !lines[idx].is_doc_end {
+      seg_lines.push(lines[idx])
+      idx += 1
+    }
+
+    if !seg_lines.is_empty() {
+      let (body_node, consumed) = parse_yaml_block(seg_lines, 0, -1, ids)
+      let body_with_lead = if doc_children.is_empty() && !pre_triv.is_empty() {
+        let merged_lead = pre_triv.copy()
+        for t in body_node.leading_trivia {
+          merged_lead.push(t)
+        }
+        body_node.with_trivia(leading_trivia=merged_lead)
+      } else {
+        body_node
+      }
+      doc_children.push(body_with_lead)
+      if consumed < seg_lines.length() {
+        let rem = StringBuilder()
+        let mut bad = false
+        for r = consumed; r < seg_lines.length(); r = r + 1 {
+          if !seg_lines[r].is_blank_or_comment {
+            bad = true
+          }
+          rem.write_string(seg_lines[r].raw)
+        }
+        doc_children.push(
+          @cst.CstNode::leaf(
+            id=ids.alloc(),
+            if bad {
+              @cst.ErrorFragment
+            } else {
+              @cst.RawLine
+            },
+            rem.to_string(),
+            has_error=bad,
+          ),
+        )
+      }
+    }
+
+    if idx < n && lines[idx].is_doc_end {
+      doc_children.push(
+        @cst.CstNode::leaf(id=ids.alloc(), @cst.Punctuation, lines[idx].raw),
+      )
+      idx += 1
+    }
+
+    doc_nodes.push(
+      @cst.CstNode::interior(
+        id=ids.alloc(),
+        @cst.ModuleBlock,
+        doc_children,
+        ordering=@cst.Sequential,
+        signature=Some("yamldoc#" + doc_idx.to_string()),
+      ),
+    )
+    doc_idx += 1
+  }
+
   let root = @cst.CstNode::interior(
     id=ids.alloc(),
     @cst.SourceFile,
-    children,
+    doc_nodes,
+    ordering=@cst.Sequential,
     span=@cst.ByteSpan::new(0, source.length()),
   )
   let (reindexed, _) = @cst.reindex_tree(root)
@@ -103,31 +265,96 @@ fn parse_yaml_block(
 }
 
 ///|
-fn extract_yaml_key(trimmed : String) -> (String, String)? {
-  // Match `key:` or `key: value` outside quotes
-  let mut in_quote : Char? = None
-  let mut idx = 0
-  for ch in trimmed {
-    match in_quote {
-      Some(q) => if ch == q { in_quote = None }
-      None =>
-        if ch == '"' || ch == '\'' {
-          in_quote = Some(ch)
-        } else if ch == ':' {
-          let after = idx + 1
-          if after == trimmed.length() ||
-            trimmed[after:after + 1].to_owned() == " " {
-            let k = trimmed[:idx].trim().to_owned()
-            let v = trimmed[after:].trim().to_owned()
-            if !k.is_empty() {
-              return Some((k, v))
-            }
-          }
-        }
-    }
-    idx += ch.utf16_len()
+fn extract_yaml_key(trimmed : String) -> (String, String, Bool)? {
+  match @config_model.split_yaml_key_colon(trimmed) {
+    Some((raw_k, rhs)) =>
+      match @config_model.canonicalize_yaml_key(raw_k) {
+        Ok(canon_k) => Some((canon_k, rhs, true))
+        Err(_) => Some((raw_k, rhs, false))
+      }
+    None => None
   }
-  None
+}
+
+///|
+fn parse_yaml_inline_flow_map_cst(
+  raw_line : String,
+  ids : IdGen,
+) -> @cst.CstNode? {
+  // Split `<prefix_up_to_brace>{<entries>}<suffix_after_brace>`
+  let open_idx = match raw_line.find("{") {
+    Some(i) => i
+    None => return None
+  }
+  let close_idx = match raw_line.rev_find("}") {
+    Some(i) => i
+    None => return None
+  }
+  if close_idx <= open_idx {
+    return None
+  }
+  let prefix = raw_line[:open_idx + 1].to_owned()
+  let inner = raw_line[open_idx + 1:close_idx].to_owned()
+  let suffix = raw_line[close_idx:].to_owned()
+  // Reject nested braces for simple inline flow map CST
+  if inner.contains("{") || inner.contains("[") {
+    return None
+  }
+  let children : Array[@cst.CstNode] = [
+    @cst.CstNode::leaf(id=ids.alloc(), @cst.Punctuation, prefix),
+  ]
+  if !inner.trim().is_empty() {
+    let parts : Array[String] = []
+    for seg in inner.split(",") {
+      parts.push(seg.to_owned())
+    }
+    for i = 0; i < parts.length(); i = i + 1 {
+      let part = parts[i]
+      if part.trim().is_empty() {
+        continue
+      }
+      let sig_opt = match extract_yaml_key(part.trim().to_owned()) {
+        Some((ck, _, true)) => Some("key:" + ck)
+        _ => None
+      }
+      // Keep leading spaces in leading_trivia so comma synthesis works cleanly
+      let mut sp_len = 0
+      for ch in part {
+        if ch == ' ' || ch == '\t' {
+          sp_len += 1
+        } else {
+          break
+        }
+      }
+      let lead = if sp_len > 0 {
+        [@cst.Trivia::spaces(part[:sp_len].to_owned())]
+      } else {
+        []
+      }
+      let body = part[sp_len:].to_owned()
+      children.push(
+        @cst.CstNode::leaf(
+          id=ids.alloc(),
+          @cst.ObjectEntry,
+          body,
+          signature=sig_opt,
+          leading_trivia=lead,
+        ),
+      )
+      if i + 1 < parts.length() {
+        children.push(@cst.CstNode::leaf(id=ids.alloc(), @cst.Punctuation, ","))
+      }
+    }
+  }
+  children.push(@cst.CstNode::leaf(id=ids.alloc(), @cst.Punctuation, suffix))
+  Some(
+    @cst.CstNode::interior(
+      id=ids.alloc(),
+      @cst.ObjectNode,
+      children,
+      ordering=@cst.CommutativeByKey,
+    ),
+  )
 }
 
 ///|
@@ -154,12 +381,10 @@ fn parse_yaml_mapping(
       idx += 1
     }
     if idx >= n || lines[idx].indent < map_indent {
-      // Do not consume trailing blank/comment lines belonging to outer scope
       idx = saved
       break
     }
-    if lines[idx].indent > map_indent {
-      // Misaligned continuation line
+    if lines[idx].has_tab_indent || lines[idx].indent > map_indent {
       entries.push(
         @cst.CstNode::leaf(
           id=ids.alloc(),
@@ -178,19 +403,49 @@ fn parse_yaml_mapping(
     }
 
     match extract_yaml_key(lines[idx].trimmed) {
-      Some((key, inline_val)) => {
+      Some((key, inline_val, key_ok)) => {
+        // Strip optional `&anchor` prefix when checking if nested block follows
+        let mut effective_inline = inline_val
+        if effective_inline.has_prefix("&") {
+          match effective_inline.find(" ") {
+            Some(sp) =>
+              effective_inline = effective_inline[sp + 1:].trim().to_owned()
+            None => effective_inline = ""
+          }
+        }
+
+        // Single-line flow map `env: { A: 1, B: 2 }` -> parse as commutative `ObjectNode`!
+        if effective_inline.has_prefix("{") && effective_inline.has_suffix("}") {
+          match parse_yaml_inline_flow_map_cst(lines[idx].raw, ids) {
+            Some(flow_obj) => {
+              idx += 1
+              entries.push(
+                @cst.CstNode::interior(
+                  id=ids.alloc(),
+                  @cst.MappingEntry,
+                  [flow_obj],
+                  signature=Some("key:" + key),
+                  leading_trivia=lead_triv,
+                  has_error=!key_ok,
+                ),
+              )
+              continue
+            }
+            None => ()
+          }
+        }
+
         let header_leaf = @cst.CstNode::leaf(
           id=ids.alloc(),
           @cst.KeyValue,
           lines[idx].raw,
+          has_error=!key_ok,
         )
         idx += 1
         let entry_children : Array[@cst.CstNode] = [header_leaf]
-        if inline_val == "|" ||
-          inline_val == "|-" ||
-          inline_val == ">" ||
-          inline_val == ">-" {
-          // Consume multiline scalar lines with indent > map_indent
+
+        if @config_model.parse_yaml_block_scalar_header(effective_inline) !=
+          None {
           let scalar_buf = StringBuilder()
           while idx < n {
             if lines[idx].trimmed.is_empty() || lines[idx].indent > map_indent {
@@ -206,8 +461,7 @@ fn parse_yaml_mapping(
               @cst.CstNode::leaf(id=ids.alloc(), @cst.StringLiteral, s_text),
             )
           }
-        } else if inline_val.is_empty() || inline_val.has_prefix("#") {
-          // Check if nested indented block follows
+        } else if effective_inline.is_empty() {
           let mut peek_i = idx
           while peek_i < n && lines[peek_i].is_blank_or_comment {
             peek_i += 1
@@ -219,14 +473,75 @@ fn parse_yaml_mapping(
             entry_children.push(nested)
             idx = after_nested
           }
+        } else if (
+            effective_inline.has_prefix("[") &&
+            !effective_inline.has_suffix("]")
+          ) ||
+          (
+            effective_inline.has_prefix("{") &&
+            !effective_inline.has_suffix("}")
+          ) {
+          // Multiline flow collection `[ ... \n ... ]`
+          let flow_buf = StringBuilder()
+          let mut depth = 0
+          for c in effective_inline {
+            if c == '[' || c == '{' {
+              depth += 1
+            } else if c == ']' || c == '}' {
+              depth -= 1
+            }
+          }
+          while idx < n && depth > 0 {
+            flow_buf.write_string(lines[idx].raw)
+            for c in lines[idx].trimmed {
+              if c == '[' || c == '{' {
+                depth += 1
+              } else if c == ']' || c == '}' {
+                depth -= 1
+              }
+            }
+            idx += 1
+          }
+          let f_txt = flow_buf.to_string()
+          if !f_txt.is_empty() {
+            entry_children.push(
+              @cst.CstNode::leaf(
+                id=ids.alloc(),
+                @cst.Expr,
+                f_txt,
+                has_error=depth != 0,
+              ),
+            )
+          }
+        } else {
+          // Plain multiline continuation lines (without `:` or `- `)
+          let cont_buf = StringBuilder()
+          while idx < n &&
+                !lines[idx].is_blank_or_comment &&
+                lines[idx].indent > map_indent &&
+                extract_yaml_key(lines[idx].trimmed) == None &&
+                !(lines[idx].trimmed == "-" ||
+                lines[idx].trimmed.has_prefix("- ")) {
+            cont_buf.write_string(lines[idx].raw)
+            idx += 1
+          }
+          let c_txt = cont_buf.to_string()
+          if !c_txt.is_empty() {
+            entry_children.push(
+              @cst.CstNode::leaf(id=ids.alloc(), @cst.StringLiteral, c_txt),
+            )
+          }
         }
+
+        let sig = if key == "<<" { None } else { Some("key:" + key) }
         entries.push(
           @cst.CstNode::interior(
             id=ids.alloc(),
             @cst.MappingEntry,
             entry_children,
-            signature=Some("key:" + key),
+            signature=sig,
             leading_trivia=lead_triv,
+            has_error=!key_ok,
           ),
         )
       }
@@ -234,9 +549,10 @@ fn parse_yaml_mapping(
         entries.push(
           @cst.CstNode::leaf(
             id=ids.alloc(),
-            @cst.RawLine,
+            @cst.ErrorFragment,
             lines[idx].raw,
             leading_trivia=lead_triv,
+            has_error=true,
           ),
         )
         idx += 1
@@ -263,7 +579,8 @@ fn parse_yaml_sequence(
   ids : IdGen,
 ) -> (@cst.CstNode, Int32) {
   let n = lines.length()
-  let items : Array[@cst.CstNode] = []
+  let raw_items : Array[(Array[@cst.Trivia], Int32, Int32, String?)] = []
+  let sig_counts : @hashmap.HashMap[String, Int32] = @hashmap.HashMap([])
   let mut idx = start_idx
 
   while idx < n {
@@ -288,34 +605,31 @@ fn parse_yaml_sequence(
       break
     }
 
+    let item_start = idx
     let first_line = lines[idx]
     let after_dash = if first_line.trimmed.length() >= 2 {
       first_line.trimmed[2:].trim().to_owned()
     } else {
       ""
     }
-    let mut item_sig : String? = match extract_yaml_key(after_dash) {
-      Some((k, v)) =>
-        if (k == "name" || k == "id" || k == "uses") && !v.is_empty() {
+    let mut cand_sig : String? = match extract_yaml_key(after_dash) {
+      Some((k, v, true)) =>
+        if (k == "name" || k == "id") && !v.is_empty() {
           Some("item:" + k + "=" + v)
         } else {
           None
         }
-      None => None
+      _ => None
     }
 
-    let item_lines_buf = StringBuilder()
-    item_lines_buf.write_string(first_line.raw)
     idx += 1
     while idx < n {
       if lines[idx].is_blank_or_comment {
-        // Look ahead to see if another child line of this sequence item follows
         let mut look = idx
         while look < n && lines[look].is_blank_or_comment {
           look += 1
         }
         if look < n && lines[look].indent > seq_indent {
-          item_lines_buf.write_string(lines[idx].raw)
           idx += 1
           continue
         } else {
@@ -323,28 +637,92 @@ fn parse_yaml_sequence(
         }
       }
       if lines[idx].indent > seq_indent {
-        if item_sig == None {
+        if cand_sig == None {
           match extract_yaml_key(lines[idx].trimmed) {
-            Some((k, v)) =>
+            Some((k, v, true)) =>
               if (k == "name" || k == "id") && !v.is_empty() {
-                item_sig = Some("item:" + k + "=" + v)
+                cand_sig = Some("item:" + k + "=" + v)
               }
-            None => ()
+            _ => ()
           }
         }
-        item_lines_buf.write_string(lines[idx].raw)
         idx += 1
       } else {
         break
       }
     }
 
+    match cand_sig {
+      Some(s) => sig_counts.set(s, sig_counts.get(s).unwrap_or(0) + 1)
+      None => ()
+    }
+    raw_items.push((lead_triv, item_start, idx, cand_sig))
+  }
+
+  let items : Array[@cst.CstNode] = Array(capacity=raw_items.length())
+  for tup in raw_items {
+    let (lead_triv, i_start, i_end, cand_sig) = tup
+    // Only keep `item:...` signature if unique within this sequence!
+    let unique_sig = match cand_sig {
+      Some(s) =>
+        if sig_counts.get(s).unwrap_or(0) == 1 {
+          Some(s)
+        } else {
+          None
+        }
+      None => None
+    }
+    let first_ln = lines[i_start]
+    let after_dash = if first_ln.trimmed.length() >= 2 {
+      first_ln.trimmed[2:].trim().to_owned()
+    } else {
+      ""
+    }
+    let starts_with_id_header = match
+      (unique_sig, extract_yaml_key(after_dash)) {
+      (Some(_), Some((fk, fv, true))) =>
+        (fk == "name" || fk == "id") && !fv.is_empty()
+      _ => false
+    }
+
+    if starts_with_id_header && i_end > i_start + 1 {
+      // Parse `- name: build` as fixed tuple `[KeyValue(first_line), MappingNode(rest_props)]`
+      // so disjoint edits to `run:` and `env:` inside the same step merge cleanly!
+      let sub_lines : Array[YamlLine] = []
+      for k = i_start + 1; k < i_end; k = k + 1 {
+        sub_lines.push(lines[k])
+      }
+      let (rest_map, consumed) = parse_yaml_block(sub_lines, 0, seq_indent, ids)
+      if consumed == sub_lines.length() && rest_map.kind == @cst.MappingNode {
+        let hdr_leaf = @cst.CstNode::leaf(
+          id=ids.alloc(),
+          @cst.KeyValue,
+          first_ln.raw,
+        )
+        items.push(
+          @cst.CstNode::interior(
+            id=ids.alloc(),
+            @cst.SequenceItem,
+            [hdr_leaf, rest_map],
+            ordering=@cst.Sequential,
+            signature=unique_sig,
+            leading_trivia=lead_triv,
+          ),
+        )
+        continue
+      }
+    }
+
+    let item_lines_buf = StringBuilder()
+    for k = i_start; k < i_end; k = k + 1 {
+      item_lines_buf.write_string(lines[k].raw)
+    }
     items.push(
       @cst.CstNode::leaf(
         id=ids.alloc(),
         @cst.SequenceItem,
         item_lines_buf.to_string(),
-        signature=item_sig,
+        signature=unique_sig,
         leading_trivia=lead_triv,
       ),
     )

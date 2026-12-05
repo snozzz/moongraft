@@ -211,6 +211,16 @@ fn weave_commutative_key_order(
     result.push(sk)
     emit_bucket(sk, result)
   }
+  // Pin TOML root preamble (`!00_toml_root`) strictly at index 0 before any `[table]` header!
+  if result.contains("!00_toml_root") && result[0] != "!00_toml_root" {
+    let pinned : Array[String] = ["!00_toml_root"]
+    for k in result {
+      if k != "!00_toml_root" {
+        pinned.push(k)
+      }
+    }
+    return (pinned, l_reordered || r_reordered)
+  }
   (result, l_reordered || r_reordered)
 }
 
@@ -501,7 +511,8 @@ pub fn merge_commutative_containers(
   match (l_parts.open_punct, l_parts.close_punct) {
     (Some(open_p), Some(close_p)) => {
       let raw_preview = left.unparse() + right.unparse()
-      let is_multiline = raw_preview.contains("\n")
+      let is_multiline = raw_preview.contains("\n") &&
+        !(options.language == @cst.Toml && left.kind == @cst.ObjectNode)
       let indent = infer_entry_indent(
         b_parts.items,
         l_parts.items,
@@ -510,7 +521,8 @@ pub fn merge_commutative_containers(
       let want_trailing_comma = (
           l_parts.had_trailing_comma || r_parts.had_trailing_comma
         ) &&
-        options.language != @cst.Json
+        options.language != @cst.Json &&
+        options.language != @cst.Toml
       let uses_commas = left.kind == @cst.ObjectNode ||
         (left.kind == @cst.ImportGroup && options.language == @cst.MoonManifest)
       if uses_commas {
@@ -579,9 +591,12 @@ pub fn merge_commutative_containers(
           right.unparse().contains("///|") ||
           base.unparse().contains("///|")
         )
-      let normalized_items = normalize_moonbit_block_separators(
-        merged_items, uses_mbt_sep,
-      )
+      let normalized_items = if options.language == @cst.Yaml &&
+        left.kind == @cst.MappingNode {
+        normalize_yaml_mapping_indent(merged_items)
+      } else {
+        normalize_moonbit_block_separators(merged_items, uses_mbt_sep)
+      }
       for i = 0; i < normalized_items.length(); i = i + 1 {
         let mut it = normalized_items[i]
         // Ensure newline separation between consecutive line-based entries (`ImportItem`, `KeyValue`, `MappingEntry`, `FnDecl`)
@@ -668,4 +683,135 @@ fn make_synthetic_empty_partner(template : @cst.CstNode) -> @cst.CstNode {
     ordering=template.ordering,
     signature=template.signature,
   )
+}
+
+///|
+/// Ensure all sibling `MappingEntry` nodes inside a merged YAML `MappingNode` share a
+/// consistent indentation column (e.g. when two branches independently add the same parent
+/// section with 2-space vs 4-space indentation).
+fn normalize_yaml_mapping_indent(
+  entries : Array[@cst.CstNode],
+) -> Array[@cst.CstNode] {
+  if entries.length() <= 1 {
+    return entries
+  }
+  let mut target_indent = -1
+  for e in entries {
+    if e.kind == @cst.MappingEntry && !e.children.is_empty() {
+      let hdr_txt = e.children[0].unparse()
+      let mut ind = 0
+      for ch in hdr_txt {
+        if ch == ' ' {
+          ind += 1
+        } else {
+          break
+        }
+      }
+      target_indent = ind
+      break
+    }
+  }
+  if target_indent < 0 {
+    return entries
+  }
+  let out : Array[@cst.CstNode] = Array(capacity=entries.length())
+  for e in entries {
+    if e.kind == @cst.MappingEntry && !e.children.is_empty() {
+      let hdr_txt = e.children[0].unparse()
+      let mut cur_ind = 0
+      for ch in hdr_txt {
+        if ch == ' ' {
+          cur_ind += 1
+        } else {
+          break
+        }
+      }
+      if cur_ind != target_indent {
+        let delta = target_indent - cur_ind
+        out.push(shift_yaml_node_indent(e, delta))
+        continue
+      }
+    }
+    out.push(e)
+  }
+  out
+}
+
+///|
+fn shift_yaml_text_lines(text : String, delta : Int32) -> String {
+  if delta == 0 || text.is_empty() {
+    return text
+  }
+  let buf = StringBuilder()
+  let mut at_line_start = true
+  let mut rem_strip = 0
+  for ch in text {
+    if at_line_start {
+      if ch == '\n' || ch == '\r' {
+        buf.write_char(ch)
+        continue
+      }
+      if delta > 0 {
+        buf.write_string(" ".repeat(delta))
+        buf.write_char(ch)
+        at_line_start = false
+      } else {
+        rem_strip = -delta
+        at_line_start = false
+        if ch == ' ' && rem_strip > 0 {
+          rem_strip -= 1
+        } else {
+          rem_strip = 0
+          buf.write_char(ch)
+        }
+      }
+    } else if rem_strip > 0 && ch == ' ' {
+      rem_strip -= 1
+    } else {
+      rem_strip = 0
+      buf.write_char(ch)
+      if ch == '\n' {
+        at_line_start = true
+      }
+    }
+  }
+  buf.to_string()
+}
+
+///|
+fn shift_yaml_node_indent(node : @cst.CstNode, delta : Int32) -> @cst.CstNode {
+  let shifted_lead : Array[@cst.Trivia] = Array(
+    capacity=node.leading_trivia.length(),
+  )
+  for t in node.leading_trivia {
+    shifted_lead.push(
+      @cst.Trivia::new(t.kind, shift_yaml_text_lines(t.text, delta)),
+    )
+  }
+  if node.is_leaf() {
+    @cst.CstNode::leaf(
+      id=node.id,
+      node.kind,
+      shift_yaml_text_lines(node.text, delta),
+      signature=node.signature,
+      leading_trivia=shifted_lead,
+      trailing_trivia=node.trailing_trivia,
+      has_error=node.has_error,
+    )
+  } else {
+    let new_cs : Array[@cst.CstNode] = Array(capacity=node.children.length())
+    for c in node.children {
+      new_cs.push(shift_yaml_node_indent(c, delta))
+    }
+    @cst.CstNode::interior(
+      id=node.id,
+      node.kind,
+      new_cs,
+      ordering=node.ordering,
+      signature=node.signature,
+      leading_trivia=shifted_lead,
+      trailing_trivia=node.trailing_trivia,
+      has_error=node.has_error,
+    )
+  }
 }
