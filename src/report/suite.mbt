@@ -42,7 +42,7 @@ pub(all) struct SuiteSummary {
 }
 
 ///|
-/// Curated 16-scenario multi-language benchmark corpus covering parallel AI agent edits,
+/// Curated 24-scenario multi-language benchmark corpus covering parallel AI agent edits,
 /// Move+Edit refactorings, trailing-comma traps, nested config merges, and true-conflict safety!
 pub fn builtin_benchmark_corpus() -> Array[BenchmarkCase] {
   [
@@ -532,7 +532,7 @@ pub fn generate_gitconfig_snippet() -> String {
     #|    conflictStyle = diff3
     #|[merge "moongraft"]
     #|    name = MoonGraft syntax-aware 3-way CST merge driver
-    #|    driver = moongraft merge %O %A %B -o %A -p %P -L %X -L %Y -L %P
+    #|    driver = moongraft merge %O %A %B -o %A -p %P -L ours -L base -L theirs
     #|
   s
 }

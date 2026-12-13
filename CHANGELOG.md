@@ -2,16 +2,32 @@
 
 All notable changes to `MoonGraft` (`snozzz/moongraft`) are documented in this file.
 
+## [0.3.1] - 2026-12-13 (release candidate)
+
+This entry records the work relative to baseline commit `4aebe72` (`0.3.0`). Publication status and registry resolution are controlled by the release process. The commands below should be run from the exact checkout being reviewed.
+
+### Added and fixed
+
+- TOML strict validation now tracks an implicit parent after a dotted-key write, validates calendar and clock ranges instead of accepting a prefix, and rejects signed or non-decimal integers outside the stored Int64 range.
+- The configuration merge path is being tightened so a clean TOML/YAML result must pass syntax validation and three-way modification conservation. Unsafe candidates must remain conflicts with a nonzero CLI status.
+- YAML sequence conservation keeps element order and insertion positions in the comparison. Reordering one branch while another branch edits an element must either preserve both changes or remain a conflict.
+- Added focused TOML regression cases and a Chinese reproducibility guide at `docs/config-merge-verification.zh-CN.md`.
+- Updated CI/documentation instructions to distinguish source checkout verification from a published `mooncakes.io` version.
+
+### Verification commands
+
+Run `moon check --target all --deny-warn`, `moon test --deny-warn`, and `python3 scripts/verify_harness.py` after building the JavaScript bundle. Results depend on the installed MoonBit and Node.js toolchains and should be recorded from the current checkout.
+
 ## [0.3.0] - 2026-12-05
 
 ### Added
-- **Strict Configuration Semantic Model & 3-Way Conservation Gate (`src/config_model`)**: Full-specification TOML 1.0 parser (`[table]` vs `[[aot]]` vs contextual `[aot.sub]`, super-table vs dotted-key vs sealed inline-table immutability, single-line no-trailing-comma inline tables, canonical bare/quoted keys), YAML 1.2 parser (multi-document `---`/`...` streams, chomping/indented block scalars `|`/`>`/`|2`/`|-`/`|+`, flow collections, `&anchor`/`*alias`/`<<` merge keys, strict duplicate-key & tab-indent rejection), JSON/JSONC strict parser, `semantic_config_diff`, and mathematical `verify_3way_config_conservation`.
+- **Strict Configuration Semantic Model & 3-Way Conservation Gate (`src/config_model`)**: Added strict parsers and semantic conservation checks for the TOML, YAML, and JSON cases covered by the implementation, together with `semantic_config_diff` and `verify_3way_config_conservation`.
 - **Structural AST & Config Patch + 3-Way Cherry-Pick Engine (`src/patch`)**: Added `extract_patch`, `apply_patch`, and `cherry_pick` APIs and CLI subcommands (`cherry-pick`, `validate-config`, `config-diff`) for porting declarations and config path deltas across diverged/reordered branches.
-- **1,000-Trial Differential & Conservation Fuzzer (`scripts/verify_harness.py`)**: Expanded verification suite to 24 corpus scenarios (`18/18` clean + `6/6` conflicts) and 1,000 randomized adversarial trials verified against Python `tomllib`, `PyYAML` (`StrictYamlLoader`), `json`, and `moon check`.
+- **Differential & Conservation Harness (`scripts/verify_harness.py`)**: Added external-parser checks, conflict-marker checks, CLI subcommand checks, and randomized scenarios. Run it locally to obtain results for the current toolchain.
 
 ### Fixed
-- **TOML 1.0 Merge Soundness (`src/lang/toml_cst.mbt`, `src/merger`)**: Eliminated trailing commas in merged TOML inline tables, pinned root preamble keys ahead of uppercase `[Section]` headers, nested contextual `[aot.sub]` subtables under their owning `[[aot]]` entry, and enforced explicit conflict markers whenever cross-form TOML edits (`serde = "1.0"` vs `[dependencies.serde]`, `server.host` vs `[server]`, sealed inline tables) violate TOML 1.0—even when line `diff3` would emit 0 conflicts.
-- **YAML 1.2 Modification Conservation (`src/lang/yaml_cst.mbt`, `src/cst`, `src/merger`)**: Preserved exact whitespace/indentation in `StringLiteral` structural hashes for block scalars, split multi-document `---` YAML streams into distinct `ModuleBlock` documents, canonicalized quoted/unquoted mapping keys, normalized mixed 2/4-space sibling indentation, supported empty mapping headers (`config:\n`) populated on both branches, and disabled unsafe sub-line token splicing on config scalars (`app:v2` vs `worker:v1`).
+- **TOML merge safety (`src/lang/toml_cst.mbt`, `src/merger`)**: Added checks for the known inline-table, root-key ordering, array-of-tables, and cross-form table cases. Unsupported or ambiguous results must be surfaced as conflicts.
+- **YAML modification conservation (`src/lang/yaml_cst.mbt`, `src/cst`, `src/merger`)**: Added handling for the tested multi-document, block-scalar, duplicate-key, indentation, and scalar-edit cases. The current worktree extends the conservation comparison to sequence order and insertion points.
 
 ## [0.2.0] - 2026-11-26
 

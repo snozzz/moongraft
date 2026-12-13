@@ -30,6 +30,34 @@ pub fn merge_3way(
       target: "file",
       detail: "Left and Right revisions are byte-for-byte identical",
     })
+    if should_verify_clean_output(options.language, options.verify_syntax) {
+      let (ok, issues) = verify_clean_candidate(
+        base_text,
+        left_text,
+        right_text,
+        left_text,
+        options.language,
+      )
+      if !ok {
+        events.push({
+          kind: SafetyFallbackToDiff3,
+          target: "fast-path-identical",
+          detail: "Fast-path candidate rejected by syntax/conservation gate (" +
+          issues.join("; ") +
+          ")",
+        })
+        return safe_fallback_result(
+          base_text,
+          left_text,
+          right_text,
+          baseline_d3.text,
+          baseline_d3.conflict_count,
+          line_conflicts,
+          options,
+          events,
+        )
+      }
+    }
     return {
       merged_text: left_text,
       conflict_count: 0,
@@ -48,6 +76,34 @@ pub fn merge_3way(
       target: "file",
       detail: "Left matches Base; fast-forwarded to Right",
     })
+    if should_verify_clean_output(options.language, options.verify_syntax) {
+      let (ok, issues) = verify_clean_candidate(
+        base_text,
+        left_text,
+        right_text,
+        right_text,
+        options.language,
+      )
+      if !ok {
+        events.push({
+          kind: SafetyFallbackToDiff3,
+          target: "fast-path-left-is-base",
+          detail: "Fast-path candidate rejected by syntax/conservation gate (" +
+          issues.join("; ") +
+          ")",
+        })
+        return safe_fallback_result(
+          base_text,
+          left_text,
+          right_text,
+          baseline_d3.text,
+          baseline_d3.conflict_count,
+          line_conflicts,
+          options,
+          events,
+        )
+      }
+    }
     return {
       merged_text: right_text,
       conflict_count: 0,
@@ -64,6 +120,34 @@ pub fn merge_3way(
       target: "file",
       detail: "Right matches Base; fast-forwarded to Left",
     })
+    if should_verify_clean_output(options.language, options.verify_syntax) {
+      let (ok, issues) = verify_clean_candidate(
+        base_text,
+        left_text,
+        right_text,
+        left_text,
+        options.language,
+      )
+      if !ok {
+        events.push({
+          kind: SafetyFallbackToDiff3,
+          target: "fast-path-right-is-base",
+          detail: "Fast-path candidate rejected by syntax/conservation gate (" +
+          issues.join("; ") +
+          ")",
+        })
+        return safe_fallback_result(
+          base_text,
+          left_text,
+          right_text,
+          baseline_d3.text,
+          baseline_d3.conflict_count,
+          line_conflicts,
+          options,
+          events,
+        )
+      }
+    }
     return {
       merged_text: left_text,
       conflict_count: 0,
@@ -134,23 +218,16 @@ pub fn merge_3way(
   )
   let merged_text = merged_cst.unparse()
 
-  if cst_conflicts == 0 && options.verify_syntax {
-    let (ok_wf, wf_issues) = @lang.verify_well_formed(
-      merged_text,
-      options.language,
-    )
-    let (ok_cons, cons_issues) = @config_model.verify_3way_config_conservation(
+  if cst_conflicts == 0 &&
+    should_verify_clean_output(options.language, options.verify_syntax) {
+    let (ok, all_issues) = verify_clean_candidate(
       base_text,
       left_text,
       right_text,
       merged_text,
       options.language,
     )
-    if !ok_wf || !ok_cons {
-      let all_issues = wf_issues.copy()
-      for ci in cons_issues {
-        all_issues.push(ci)
-      }
+    if !ok {
       events.push({
         kind: SafetyFallbackToDiff3,
         target: "post-merge-verifier",
@@ -189,6 +266,42 @@ pub fn merge_3way(
     safety_fallback_used: false,
     events,
   }
+}
+
+///|
+/// Whether a clean candidate must pass the post-merge safety gate.
+///
+/// Structured configuration formats are always verified, even when callers
+/// disable the optional source-language verifier. A clean TOML/YAML/JSON
+/// result must never bypass strict parsing or three-way conservation.
+fn should_verify_clean_output(
+  language : @cst.Language,
+  requested : Bool,
+) -> Bool {
+  match language {
+    @cst.Json | @cst.Toml | @cst.Yaml => true
+    _ => requested
+  }
+}
+
+///|
+/// Run the complete clean-output gate for one merge candidate.
+fn verify_clean_candidate(
+  base_text : String,
+  left_text : String,
+  right_text : String,
+  merged_text : String,
+  language : @cst.Language,
+) -> (Bool, Array[String]) {
+  let (ok_wf, wf_issues) = @lang.verify_well_formed(merged_text, language)
+  let (ok_cons, cons_issues) = @config_model.verify_3way_config_conservation(
+    base_text, left_text, right_text, merged_text, language,
+  )
+  let all_issues = wf_issues.copy()
+  for ci in cons_issues {
+    all_issues.push(ci)
+  }
+  (ok_wf && ok_cons, all_issues)
 }
 
 ///|

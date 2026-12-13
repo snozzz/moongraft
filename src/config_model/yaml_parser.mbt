@@ -358,7 +358,8 @@ fn parse_yaml_flow_value(
     }
     let parts = split_top_level_commas(inner)
     let entries : Array[(String, ConfigValue)] = []
-    let seen : @hashmap.HashMap[String, Bool] = @hashmap.HashMap([])
+    let seen : @hashmap.HashMap[String, Int32] = @hashmap.HashMap([])
+    let explicit_seen : @hashmap.HashMap[String, Bool] = @hashmap.HashMap([])
     for p in parts {
       let pt = p.trim().to_owned()
       if pt.is_empty() {
@@ -370,17 +371,30 @@ fn parse_yaml_flow_value(
             Ok(k) => k
             Err(e) => return Err(e)
           }
-          if seen.contains(ck) {
+          if ck != "<<" && explicit_seen.contains(ck) {
             return Err(
               "Duplicate key '\{ck}' in YAML flow mapping (line \{line_no})",
             )
           }
-          seen.set(ck, true)
           let val = match parse_yaml_scalar_value(rv, anchors, line_no) {
             Ok(v) => v
             Err(e) => return Err(e)
           }
-          entries.push((ck, val))
+          if ck == "<<" {
+            match merge_yaml_mapping_value(val, seen, entries, line_no) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          } else {
+            explicit_seen.set(ck, true)
+            match seen.get(ck) {
+              Some(existing_idx) => entries[existing_idx] = (ck, val)
+              None => {
+                seen.set(ck, entries.length())
+                entries.push((ck, val))
+              }
+            }
+          }
         }
         None =>
           return Err(
@@ -450,7 +464,7 @@ fn consume_block_scalar(
   is_folded : Bool,
   chomp : Int32,
   explicit_indent : Int32,
-) -> (String, Int32) {
+) -> Result[(String, Int32), String] {
   let n = lines.length()
   let mut idx = start_idx
   let raw_content : Array[YLine] = []
@@ -490,7 +504,20 @@ fn consume_block_scalar(
     last_non_blank -= 1
   }
   if last_non_blank < 0 {
-    return (if chomp == 1 && !raw_content.is_empty() { "\n" } else { "" }, idx)
+    return Ok(
+      (if chomp == 1 && !raw_content.is_empty() { "\n" } else { "" }, idx),
+    )
+  }
+
+  // A non-empty content line may not be indented less than the detected block
+  // indentation.  Previously such a line was silently skipped while the
+  // caller still reported a valid scalar, which could discard YAML edits.
+  for line in raw_content {
+    if !line.trimmed.is_empty() && line.indent < block_indent {
+      return Err(
+        "YAML block scalar content is less indented than its content indent (line \{line.line_no})",
+      )
+    }
   }
 
   let body_buf = StringBuilder()
@@ -524,7 +551,7 @@ fn consume_block_scalar(
       body_buf.write_char('\n')
     }
   }
-  (body_buf.to_string(), idx)
+  Ok((body_buf.to_string(), idx))
 }
 
 ///|
@@ -618,6 +645,48 @@ fn parse_yaml_block_node(
 }
 
 ///|
+/// Apply YAML merge-key sources to a mapping. Merge sources are ordered and
+/// first-wins. Explicit mapping entries already present in `seen` therefore
+/// take precedence whether they appear before or after `<<`.
+fn merge_yaml_mapping_value(
+  value : ConfigValue,
+  seen : @hashmap.HashMap[String, Int32],
+  entries : Array[(String, ConfigValue)],
+  line_no : Int32,
+) -> Result[Unit, String] {
+  let apply_map = fn(pairs : Array[(String, ConfigValue)]) -> Unit {
+    for pair in pairs {
+      if pair.0 != "<<" && !seen.contains(pair.0) {
+        seen.set(pair.0, entries.length())
+        entries.push(pair)
+      }
+    }
+  }
+  match value {
+    MapVal(pairs) => {
+      apply_map(pairs)
+      Ok(())
+    }
+    ArrayVal(sources) => {
+      for source in sources {
+        match source {
+          MapVal(pairs) => apply_map(pairs)
+          _ =>
+            return Err(
+              "YAML merge key sequence must contain only mappings (line \{line_no})",
+            )
+        }
+      }
+      Ok(())
+    }
+    _ =>
+      Err(
+        "YAML merge key must reference a mapping or mapping sequence (line \{line_no})",
+      )
+  }
+}
+
+///|
 fn parse_yaml_map_node(
   lines : Array[YLine],
   start_idx : Int32,
@@ -628,6 +697,7 @@ fn parse_yaml_map_node(
   let mut idx = start_idx
   let entries : Array[(String, ConfigValue)] = []
   let seen : @hashmap.HashMap[String, Int32] = @hashmap.HashMap([])
+  let explicit_seen : @hashmap.HashMap[String, Bool] = @hashmap.HashMap([])
 
   while idx < n {
     let saved = idx
@@ -670,7 +740,7 @@ fn parse_yaml_map_node(
       Ok(k) => k
       Err(e) => return Err(e)
     }
-    if canon_key != "<<" && seen.contains(canon_key) {
+    if canon_key != "<<" && explicit_seen.contains(canon_key) {
       return Err(
         "Duplicate YAML mapping key '\{canon_key}' (line \{ln.line_no})",
       )
@@ -696,9 +766,13 @@ fn parse_yaml_map_node(
     let val : ConfigValue = match
       parse_yaml_block_scalar_header(effective_rhs) {
       Some((is_folded, chomp, explicit_ind)) => {
-        let (s, next_i) = consume_block_scalar(
-          lines, idx, map_indent, is_folded, chomp, explicit_ind,
-        )
+        let (s, next_i) = match
+          consume_block_scalar(
+            lines, idx, map_indent, is_folded, chomp, explicit_ind,
+          ) {
+          Ok(pair) => pair
+          Err(e) => return Err(e)
+        }
         idx = next_i
         StrVal(s)
       }
@@ -784,17 +858,12 @@ fn parse_yaml_map_node(
     }
 
     if canon_key == "<<" {
-      match val {
-        MapVal(merged_pairs) =>
-          for mp in merged_pairs {
-            if !seen.contains(mp.0) {
-              seen.set(mp.0, entries.length())
-              entries.push(mp)
-            }
-          }
-        _ => entries.push((canon_key, val))
+      match merge_yaml_mapping_value(val, seen, entries, ln.line_no) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
       }
     } else {
+      explicit_seen.set(canon_key, true)
       match seen.get(canon_key) {
         Some(existing_idx) => entries[existing_idx] = (canon_key, val)
         None => {
@@ -942,9 +1011,11 @@ fn parse_yaml_seq_node(
           for k = item_end_start; k < item_end; k = k + 1 {
             sub_slice.push(lines[k])
           }
-          let (s, _) = consume_block_scalar(
-            sub_slice, 0, seq_indent, is_f, chomp, exp_i,
-          )
+          let (s, _) = match
+            consume_block_scalar(sub_slice, 0, seq_indent, is_f, chomp, exp_i) {
+            Ok(pair) => pair
+            Err(e) => return Err(e)
+          }
           items.push(StrVal(s))
         }
         None => {
@@ -978,6 +1049,31 @@ fn parse_yaml_seq_node(
 ///|
 /// Split YAML lines into top-level documents separated by column-0 `---` / `...`
 /// (ignoring `---` that appear indented inside block scalars!).
+fn yaml_inline_document_line(raw : String, line_no : Int32) -> YLine {
+  let mut indent = 0
+  let mut has_tab_indent = false
+  for ch in raw {
+    if ch == ' ' {
+      indent += 1
+    } else if ch == '\t' {
+      has_tab_indent = true
+      indent += 1
+    } else {
+      break
+    }
+  }
+  let trimmed = raw.trim().to_owned()
+  {
+    line_no,
+    raw_no_nl: raw,
+    indent,
+    has_tab_indent,
+    trimmed,
+    is_blank_or_comment: trimmed.is_empty() || trimmed.has_prefix("#"),
+  }
+}
+
+///|
 fn split_yaml_documents(lines : Array[YLine]) -> Array[Array[YLine]] {
   let docs : Array[Array[YLine]] = []
   let mut cur : Array[YLine] = []
@@ -998,6 +1094,18 @@ fn split_yaml_documents(lines : Array[YLine]) -> Array[Array[YLine]] {
         cur = []
       }
       explicit_doc_started = true
+      // YAML permits a document body on the same line as `---`, for example
+      // `--- {kind: Service}`. Keep that body instead of silently discarding
+      // it as a marker suffix.
+      let marker_rest = if ln.raw_no_nl.length() > 3 {
+        ln.raw_no_nl[3:].to_owned()
+      } else {
+        ""
+      }
+      let rest_trimmed = marker_rest.trim().to_owned()
+      if !rest_trimmed.is_empty() && !rest_trimmed.has_prefix("#") {
+        cur.push(yaml_inline_document_line(marker_rest, ln.line_no))
+      }
       i += 1
       continue
     }

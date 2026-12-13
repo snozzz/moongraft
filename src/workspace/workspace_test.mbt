@@ -64,3 +64,23 @@ test "reconcile_agent_workspaces auto-propagates cross-branch rename when enable
   assert_true(out.contains("parse_port(\"\")"))
   assert_false(out.contains("read_port(\"\")"))
 }
+
+///|
+test "single-agent TOML workspace modification goes through the config safety gate" {
+  let base_ws : Map[String, String] = {
+    "Cargo.toml": "[server]\nport = 8080\n",
+  }
+  let invalid_agent : Map[String, String] = {
+    "Cargo.toml": "[server]\nsettings = { tls = true, }\n",
+  }
+  let plan = @workspace.reconcile_agent_workspaces(base_ws, [invalid_agent])
+  assert_eq(plan.clean_files, 0)
+  assert_eq(plan.conflicted_files, 1)
+  let report = plan.file_reports[0]
+  assert_eq(report.status, @workspace.ConflictedFile)
+  assert_true(report.conflict_count > 0)
+  match report.merged_content {
+    Some(text) => assert_true(text.contains("<<<<<<<"))
+    None => assert_true(false)
+  }
+}
