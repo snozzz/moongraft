@@ -16,6 +16,7 @@ test "TOML validates calendar and clock ranges instead of accepting prefixes" {
   let leap = "value = 2024-02-29\n"
   let invalid_date = "value = 2026-02-30\n"
   let invalid_time = "value = 29:00:00junk\n"
+  let invalid_time_offset = "value = 23:59:59.123+05:30\n"
   let invalid_datetime = "value = 2024-01-01T12:00:00junk\n"
   let valid_datetime = "value = 2024-02-29 23:59:59.123+05:30\n"
   assert_true(@config_model.validate_config_strict(leap, @cst.Toml).valid)
@@ -27,6 +28,9 @@ test "TOML validates calendar and clock ranges instead of accepting prefixes" {
   )
   assert_false(
     @config_model.validate_config_strict(invalid_time, @cst.Toml).valid,
+  )
+  assert_false(
+    @config_model.validate_config_strict(invalid_time_offset, @cst.Toml).valid,
   )
   assert_false(
     @config_model.validate_config_strict(invalid_datetime, @cst.Toml).valid,
