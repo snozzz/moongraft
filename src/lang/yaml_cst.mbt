@@ -58,6 +58,32 @@ fn split_yaml_lines(source : String) -> Array[YamlLine] {
 }
 
 ///|
+fn yaml_inline_line(raw : String) -> YamlLine {
+  let mut indent = 0
+  let mut has_tab_indent = false
+  for ch in raw {
+    if ch == ' ' {
+      indent += 1
+    } else if ch == '\t' {
+      has_tab_indent = true
+      indent += 2
+    } else {
+      break
+    }
+  }
+  let trimmed = raw.trim().to_owned()
+  {
+    raw,
+    indent,
+    has_tab_indent,
+    trimmed,
+    is_blank_or_comment: trimmed.is_empty() || trimmed.has_prefix("#"),
+    is_doc_start: false,
+    is_doc_end: false,
+  }
+}
+
+///|
 /// Lossless indentation-aware YAML 1.2 CST parser supporting:
 /// - Multi-document YAML streams (`---` / `...` document boundaries preserved as distinct `ModuleBlock`s!)
 /// - Canonicalized mapping keys (`"port"` == `'port'` == `port`)
@@ -141,20 +167,41 @@ pub fn parse_yaml_cst(source : String) -> @cst.CstNode {
       break
     }
 
+    let seg_lines : Array[YamlLine] = []
     if lines[idx].is_doc_start {
-      doc_children.push(
-        @cst.CstNode::leaf(
-          id=ids.alloc(),
-          @cst.Keyword,
-          lines[idx].raw,
-          leading_trivia=pre_triv,
-        ),
-      )
+      let marker = lines[idx]
+      let marker_rest = if marker.raw.length() > 3 {
+        marker.raw[3:].to_owned()
+      } else {
+        ""
+      }
+      let rest_trimmed = marker_rest.trim().to_owned()
+      if !rest_trimmed.is_empty() && !rest_trimmed.has_prefix("#") {
+        // Keep the marker and its inline body as separate CST nodes. Their
+        // concatenation remains byte-for-byte identical to the original line.
+        doc_children.push(
+          @cst.CstNode::leaf(
+            id=ids.alloc(),
+            @cst.Keyword,
+            marker.raw[:3].to_owned(),
+            leading_trivia=pre_triv,
+          ),
+        )
+        seg_lines.push(yaml_inline_line(marker_rest))
+      } else {
+        doc_children.push(
+          @cst.CstNode::leaf(
+            id=ids.alloc(),
+            @cst.Keyword,
+            marker.raw,
+            leading_trivia=pre_triv,
+          ),
+        )
+      }
       idx += 1
     }
 
     // Slice lines up to next `---` or `...`
-    let seg_lines : Array[YamlLine] = []
     while idx < n && !lines[idx].is_doc_start && !lines[idx].is_doc_end {
       seg_lines.push(lines[idx])
       idx += 1
@@ -259,6 +306,20 @@ fn parse_yaml_block(
     lines[probe].trimmed.has_prefix("- ")
   if is_seq {
     parse_yaml_sequence(lines, start_idx, block_indent, ids)
+  } else if lines[probe].trimmed.has_prefix("{") &&
+    lines[probe].trimmed.has_suffix("}") {
+    // A flow mapping is also a valid document root.  Keeping its entries as
+    // an ObjectNode lets `--- {a: 1}` participate in structural merging.
+    match parse_yaml_inline_flow_map_cst(lines[probe].raw, ids) {
+      Some(flow) => (flow, probe + 1)
+      None => parse_yaml_mapping(lines, start_idx, block_indent, ids)
+    }
+  } else if lines[probe].trimmed.has_prefix("[") &&
+    lines[probe].trimmed.has_suffix("]") {
+    (
+      @cst.CstNode::leaf(id=ids.alloc(), @cst.SequenceItem, lines[probe].raw),
+      probe + 1,
+    )
   } else {
     parse_yaml_mapping(lines, start_idx, block_indent, ids)
   }
@@ -314,7 +375,7 @@ fn parse_yaml_inline_flow_map_cst(
         continue
       }
       let sig_opt = match extract_yaml_key(part.trim().to_owned()) {
-        Some((ck, _, true)) => Some("key:" + ck)
+        Some((ck, _, true)) => if ck == "<<" { None } else { Some("key:" + ck) }
         _ => None
       }
       // Keep leading spaces in leading_trivia so comma synthesis works cleanly

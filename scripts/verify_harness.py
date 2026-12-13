@@ -2,7 +2,7 @@
 """
 MoonGraft Differential, Semantic Conservation & Compiler-in-the-Loop Harness
 ============================================================================
-Independently validates MoonGraft v0.3.0 against:
+Independently validates the current MoonGraft checkout against:
   1. Real Git baseline (`git merge-file --diff3 -p`) on disk
   2. Strict external specification parsers & compilers on EVERY clean merge (`rc == 0`):
      - JSON:    Python `json.loads(..., object_pairs_hook=reject_dup_keys)`
@@ -120,7 +120,14 @@ def run_cli(cli_cmd: list[str], args: list[str]) -> subprocess.CompletedProcess[
 
 
 def run_moongraft_merge(
-    cli_cmd: list[str], tmpdir: Path, filename: str, base: str, left: str, right: str, tag: str = "0"
+    cli_cmd: list[str],
+    tmpdir: Path,
+    filename: str,
+    base: str,
+    left: str,
+    right: str,
+    tag: str = "0",
+    output_path: Path | None = None,
 ) -> tuple[int, str]:
     b_p = tmpdir / f"base_{tag}_{filename}"
     l_p = tmpdir / f"left_{tag}_{filename}"
@@ -128,8 +135,12 @@ def run_moongraft_merge(
     b_p.write_text(base, encoding="utf-8")
     l_p.write_text(left, encoding="utf-8")
     r_p.write_text(right, encoding="utf-8")
-    proc = run_cli(cli_cmd, ["merge", str(b_p), str(l_p), str(r_p), "-p", filename])
-    return proc.returncode, proc.stdout
+    args = ["merge", str(b_p), str(l_p), str(r_p), "-p", filename]
+    if output_path is not None:
+        args.extend(["--out", str(output_path)])
+    proc = run_cli(cli_cmd, args)
+    merged = output_path.read_text(encoding="utf-8") if output_path is not None and output_path.exists() else proc.stdout
+    return proc.returncode, merged
 
 
 def run_git_merge_file(
@@ -504,6 +515,264 @@ def main() -> int:
         assert cp_run.returncode == 0
         cp_parsed = tomllib.loads(cp_run.stdout)
         assert cp_parsed["title"] == "prod" and cp_parsed["server"]["port"] == 9090 and cp_parsed["server"]["tls"] is True
+
+        # 2b. Explicit acceptance regressions for configuration merge safety.
+        # These cases require clean output and compare the complete parsed tree,
+        # including root keys, inline tables, nested mappings, and workflow steps.
+        toml_base = (
+            'title = "app"\n\n'
+            '[package]\nname = "demo"\n\n'
+            '[dependencies]\nbase = "1.0"\n'
+        )
+        toml_left = (
+            'title = "app"\nedition = "2024"\n\n'
+            '[package]\nname = "demo"\n\n'
+            '[dependencies]\nbase = "1.0"\n'
+            'serde = { version = "1.0", features = ["derive"] }\n'
+        )
+        toml_right = (
+            'title = "app"\n\n'
+            '[package]\nname = "demo"\n\n'
+            '[dependencies]\nbase = "1.0"\ntokio = "1.40"\n\n'
+            '[features]\ndefault = []\n'
+        )
+        expected_toml = tomllib.loads(
+            'title = "app"\nedition = "2024"\n\n'
+            '[package]\nname = "demo"\n\n'
+            '[dependencies]\nbase = "1.0"\n'
+            'serde = { version = "1.0", features = ["derive"] }\n'
+            'tokio = "1.40"\n\n'
+            '[features]\ndefault = []\n'
+        )
+        toml_out = tmp / "acceptance.toml.out"
+        toml_rc, toml_text = run_moongraft_merge(
+            cli_cmd,
+            tmp,
+            "acceptance.toml",
+            toml_base,
+            toml_left,
+            toml_right,
+            tag="accept-toml",
+            output_path=toml_out,
+        )
+        assert toml_rc == 0, f"TOML acceptance merge failed: {toml_text}"
+        assert toml_text == toml_out.read_text(encoding="utf-8")
+        assert tomllib.loads(toml_text) == expected_toml
+        toml_swap_rc, toml_swap_text = run_moongraft_merge(
+            cli_cmd,
+            tmp,
+            "acceptance.toml",
+            toml_base,
+            toml_right,
+            toml_left,
+            tag="accept-toml-swap",
+        )
+        assert toml_swap_rc == 0
+        assert tomllib.loads(toml_swap_text) == expected_toml
+
+        yaml_base = (
+            "name: CI\n"
+            "jobs:\n"
+            "  build:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    env:\n"
+            "      NODE_ENV: test\n"
+            "    steps:\n"
+            "      - name: checkout\n"
+            "        uses: actions/checkout@v4\n"
+            "      - name: test\n"
+            "        run: moon test\n"
+        )
+        yaml_left = (
+            "name: CI\n"
+            "jobs:\n"
+            "  build:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    env:\n"
+            "      NODE_ENV: test\n"
+            "      COVERAGE: \"1\"\n"
+            "    steps:\n"
+            "      - name: checkout\n"
+            "        uses: actions/checkout@v4\n"
+            "      - name: test\n"
+            "        run: moon test\n"
+            "        timeout-minutes: 15\n"
+        )
+        yaml_right = (
+            "name: CI\n"
+            "jobs:\n"
+            "  build:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    env:\n"
+            "      NODE_ENV: test\n"
+            "      CACHE: \"1\"\n"
+            "    steps:\n"
+            "      - name: checkout\n"
+            "        uses: actions/checkout@v4\n"
+            "      - name: test\n"
+            "        run: moon test\n"
+            "      - name: package\n"
+            "        run: moon package\n"
+        )
+        expected_yaml = strict_yaml_load_all(
+            "name: CI\n"
+            "jobs:\n"
+            "  build:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    env:\n"
+            "      NODE_ENV: test\n"
+            "      COVERAGE: \"1\"\n"
+            "      CACHE: \"1\"\n"
+            "    steps:\n"
+            "      - name: checkout\n"
+            "        uses: actions/checkout@v4\n"
+            "      - name: test\n"
+            "        run: moon test\n"
+            "        timeout-minutes: 15\n"
+            "      - name: package\n"
+            "        run: moon package\n"
+        )
+        yaml_rc, yaml_text = run_moongraft_merge(
+            cli_cmd,
+            tmp,
+            "acceptance.yaml",
+            yaml_base,
+            yaml_left,
+            yaml_right,
+            tag="accept-yaml",
+        )
+        assert yaml_rc == 0, f"YAML acceptance merge failed: {yaml_text}"
+        assert strict_yaml_load_all(yaml_text) == expected_yaml
+        yaml_swap_rc, yaml_swap_text = run_moongraft_merge(
+            cli_cmd,
+            tmp,
+            "acceptance.yaml",
+            yaml_base,
+            yaml_right,
+            yaml_left,
+            tag="accept-yaml-swap",
+        )
+        assert yaml_swap_rc == 0
+        assert strict_yaml_load_all(yaml_swap_text) == expected_yaml
+
+        bad_fast_forward = "[server]\nsettings = { tls = true, }\n"
+        bad_rc, bad_text = run_moongraft_merge(
+            cli_cmd,
+            tmp,
+            "bad-fast-forward.toml",
+            "[server]\nport = 8080\n",
+            "[server]\nport = 8080\n",
+            bad_fast_forward,
+            tag="bad-fast-forward",
+        )
+        assert bad_rc == 1
+        assert "<<<<<<<" in bad_text
+
+        # All three revisions below are valid TOML. Their independent dotted
+        # namespace edits become an invalid duplicate table only when merged.
+        # The old merger returned that invalid text with rc=0.
+        toml_namespace_base = "[a.b.c]\nx = 1\n"
+        toml_namespace_left = "[a.b.c]\nx = 1\n[a]\nb.d = 2\n"
+        toml_namespace_right = "[a.b.c]\nx = 1\n[a]\n[a.b]\ne = 3\n"
+        tomllib.loads(toml_namespace_base)
+        tomllib.loads(toml_namespace_left)
+        tomllib.loads(toml_namespace_right)
+        toml_namespace_rc, toml_namespace_text = run_moongraft_merge(
+            cli_cmd,
+            tmp,
+            "dotted-namespace.toml",
+            toml_namespace_base,
+            toml_namespace_left,
+            toml_namespace_right,
+            tag="dotted-namespace",
+        )
+        assert toml_namespace_rc == 1
+        assert "<<<<<<<" in toml_namespace_text
+
+        conflicting_yaml_rc, conflicting_yaml_text = run_moongraft_merge(
+            cli_cmd,
+            tmp,
+            "conflicting.yaml",
+            "service:\n  port: 80\n",
+            "service:\n  port: 8080\n",
+            "service:\n  port: 9090\n",
+            tag="conflicting-yaml",
+        )
+        assert conflicting_yaml_rc == 1
+        assert "<<<<<<<" in conflicting_yaml_text
+
+        # A legal keyed-sequence reorder plus disjoint insertions used to be
+        # reported clean while silently violating the left branch's order.
+        reordered_yaml_rc, reordered_yaml_text = run_moongraft_merge(
+            cli_cmd,
+            tmp,
+            "reordered-sequence.yaml",
+            "items:\n"
+            "  - name: a\n    value: 1\n"
+            "  - name: b\n    value: 2\n"
+            "  - name: c\n    value: 3\n",
+            "items:\n"
+            "  - name: x\n    value: 19\n"
+            "  - name: a\n    value: 1\n"
+            "  - name: b\n    value: 2\n"
+            "  - name: c\n    value: 13\n",
+            "items:\n"
+            "  - name: b\n    value: 2\n"
+            "  - name: y\n    value: 5\n"
+            "  - name: a\n    value: 1\n"
+            "  - name: c\n    value: 3\n",
+            tag="reordered-sequence",
+        )
+        assert reordered_yaml_rc == 1
+        assert "<<<<<<<" in reordered_yaml_text
+
+        # The historical keyed-sequence bug was especially easy to miss with
+        # workflow steps: both branches add the same `lint` step, but at
+        # different positions.  The old merger returned rc=0 with two lint
+        # entries.  A clean result would lose one branch's ordering intent, so
+        # the fixed merger must preserve the conflict explicitly.
+        workflow_base = (
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: checkout\n"
+            "        run: echo checkout\n"
+            "      - name: test\n"
+            "        run: echo test\n"
+        )
+        workflow_left = (
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: lint\n"
+            "        run: echo lint\n"
+            "      - name: checkout\n"
+            "        run: echo checkout\n"
+            "      - name: test\n"
+            "        run: echo test\n"
+        )
+        workflow_right = (
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: checkout\n"
+            "        run: echo checkout\n"
+            "      - name: lint\n"
+            "        run: echo lint\n"
+            "      - name: test\n"
+            "        run: echo test\n"
+        )
+        workflow_rc, workflow_text = run_moongraft_merge(
+            cli_cmd,
+            tmp,
+            "workflow.yaml",
+            workflow_base,
+            workflow_left,
+            workflow_right,
+            tag="workflow-step-order",
+        )
+        assert workflow_rc == 1
+        assert "<<<<<<<" in workflow_text
 
         # 3. Real `git merge-file` differential check
         real_git_scenarios = [

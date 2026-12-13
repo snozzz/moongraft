@@ -10,6 +10,7 @@ fn build_cli() -> @argparse.Command {
         long="output",
         about="Write merged output to file (e.g. %A in Git merge driver)",
       ),
+      @argparse.OptionArg("out", long="out", about="Alias for --output"),
       @argparse.OptionArg(
         "path",
         short='p',
@@ -60,6 +61,7 @@ fn build_cli() -> @argparse.Command {
         long="output",
         about="Write resolved output to file",
       ),
+      @argparse.OptionArg("out", long="out", about="Alias for --output"),
       @argparse.OptionArg(
         "lang",
         long="lang",
@@ -123,7 +125,7 @@ fn build_cli() -> @argparse.Command {
 
   let bench_cmd = @argparse.Command(
     "bench-suite",
-    about="Run built-in 16-case multi-language benchmark comparing MoonGraft vs line diff3",
+    about="Run built-in 24-case multi-language benchmark comparing MoonGraft vs line diff3",
     flags=[
       @argparse.FlagArg(
         "json",
@@ -222,6 +224,7 @@ fn build_cli() -> @argparse.Command {
         long="output",
         about="Write cherry-picked output to file",
       ),
+      @argparse.OptionArg("out", long="out", about="Alias for --output"),
       @argparse.OptionArg(
         "path",
         short='p',
@@ -257,7 +260,7 @@ fn build_cli() -> @argparse.Command {
 
   @argparse.Command(
     "moongraft",
-    version="0.3.0",
+    version="0.3.1",
     about="MoonGraft: Syntax-aware 3-way CST merge engine, strict config guard & Git merge driver",
     subcommand_required=true,
     arg_required_else_help=true,
@@ -273,6 +276,15 @@ fn first_val(m : @argparse.Matches, key : String) -> String? {
   match m.values.get(key) {
     Some(arr) => if !arr.is_empty() { Some(arr[0]) } else { None }
     None => None
+  }
+}
+
+///|
+/// Resolve the canonical output option and its short `--out` compatibility alias.
+fn first_output_val(m : @argparse.Matches) -> String? {
+  match first_val(m, "output") {
+    Some(v) => Some(v)
+    None => first_val(m, "out")
   }
 }
 
@@ -389,7 +401,8 @@ fn run_merge_subcommand(sub : @argparse.Matches) -> Unit {
   let labels = match sub.values.get("label") {
     Some(ls) =>
       if ls.length() >= 3 {
-        // Git `-L %X -L %Y -L %P` or `git merge-file -L ours -L base -L theirs`
+        // Git merge-driver labels use stable ours/base/theirs names while
+        // `%P` supplies the logical path for language detection.
         @diff3.MergeLabels::new(ls[1], ls[0], ls[2])
       } else if ls.length() == 2 {
         @diff3.MergeLabels::new("BASE", ls[0], ls[1])
@@ -411,7 +424,8 @@ fn run_merge_subcommand(sub : @argparse.Matches) -> Unit {
     labels~,
   )
 
-  match first_val(sub, "output") {
+  let output_path = first_output_val(sub)
+  match output_path {
     Some(out_path) =>
       match io_write_file(out_path, result.merged_text) {
         Ok(_) => ()
@@ -457,7 +471,7 @@ fn run_solve_subcommand(sub : @argparse.Matches) -> Unit {
   let target_out : String? = if flag_on(sub, "in_place") {
     Some(file_path)
   } else {
-    first_val(sub, "output")
+    first_output_val(sub)
   }
   match target_out {
     Some(out_p) =>
@@ -746,7 +760,8 @@ fn run_cherry_pick_subcommand(sub : @argparse.Matches) -> Unit {
   )
   let res = @patch.apply_structural_patch(target_src, patch, style~)
 
-  match first_val(sub, "output") {
+  let output_path = first_output_val(sub)
+  match output_path {
     Some(out_p) =>
       match io_write_file(out_p, res.merged_text) {
         Ok(_) => ()

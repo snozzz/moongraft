@@ -252,17 +252,42 @@ pub fn reconcile_agent_workspaces(
             semantic_hazards: [],
           })
         } else if modified_versions.length() == 1 {
-          merged_files[path] = modified_versions[0]
-          clean_files += 1
-          reports.push({
+          // Route even a single-agent modification through the normal
+          // 3-way merge gate. Directly forwarding the branch text would let
+          // invalid TOML/YAML bypass strict validation and conservation.
+          let (mres, hazards) = merge_n_way_file(
             path,
-            language: lang.slug(),
-            status: ModifiedSingleAgent,
-            conflict_count: 0,
-            line_diff3_conflicts: 0,
-            merged_content: Some(modified_versions[0]),
-            semantic_hazards: [],
-          })
+            b_content,
+            modified_versions,
+            propagate_renames~,
+          )
+          merged_files[path] = mres.merged_text
+          if mres.conflict_count == 0 {
+            clean_files += 1
+            if mres.line_diff3_conflicts > 0 {
+              diff3_saved += mres.line_diff3_conflicts
+            }
+            reports.push({
+              path,
+              language: lang.slug(),
+              status: ModifiedSingleAgent,
+              conflict_count: 0,
+              line_diff3_conflicts: mres.line_diff3_conflicts,
+              merged_content: Some(mres.merged_text),
+              semantic_hazards: hazards,
+            })
+          } else {
+            conflicted_files += 1
+            reports.push({
+              path,
+              language: lang.slug(),
+              status: ConflictedFile,
+              conflict_count: mres.conflict_count,
+              line_diff3_conflicts: mres.line_diff3_conflicts,
+              merged_content: Some(mres.merged_text),
+              semantic_hazards: hazards,
+            })
+          }
         } else {
           let (mres, hazards) = merge_n_way_file(
             path,
@@ -312,51 +337,41 @@ pub fn reconcile_agent_workspaces(
           path,
           content=if !additions.is_empty() { additions[0] } else { "" },
         )
-        if additions.length() == 1 {
-          merged_files[path] = additions[0]
+        // Route new files through the same merge gate, including the
+        // single-agent case. This prevents invalid TOML/YAML additions from
+        // being reported as clean by direct text forwarding.
+        let (mres, hazards) = merge_n_way_file(
+          path,
+          "",
+          additions,
+          propagate_renames~,
+        )
+        merged_files[path] = mres.merged_text
+        if mres.conflict_count == 0 {
           clean_files += 1
+          if mres.line_diff3_conflicts > 0 {
+            diff3_saved += mres.line_diff3_conflicts
+          }
           reports.push({
             path,
             language: lang.slug(),
             status: AddedCleanly,
             conflict_count: 0,
-            line_diff3_conflicts: 0,
-            merged_content: Some(additions[0]),
-            semantic_hazards: [],
+            line_diff3_conflicts: mres.line_diff3_conflicts,
+            merged_content: Some(mres.merged_text),
+            semantic_hazards: hazards,
           })
         } else {
-          // Two agents created the same new file path (`e.g. moon.pkg` or `utils.mbt`) -> merge over `""`!
-          let (mres, hazards) = merge_n_way_file(
+          conflicted_files += 1
+          reports.push({
             path,
-            "",
-            additions,
-            propagate_renames~,
-          )
-          merged_files[path] = mres.merged_text
-          if mres.conflict_count == 0 {
-            clean_files += 1
-            diff3_saved += mres.line_diff3_conflicts
-            reports.push({
-              path,
-              language: lang.slug(),
-              status: AddedCleanly,
-              conflict_count: 0,
-              line_diff3_conflicts: mres.line_diff3_conflicts,
-              merged_content: Some(mres.merged_text),
-              semantic_hazards: hazards,
-            })
-          } else {
-            conflicted_files += 1
-            reports.push({
-              path,
-              language: lang.slug(),
-              status: ConflictedFile,
-              conflict_count: mres.conflict_count,
-              line_diff3_conflicts: mres.line_diff3_conflicts,
-              merged_content: Some(mres.merged_text),
-              semantic_hazards: hazards,
-            })
-          }
+            language: lang.slug(),
+            status: ConflictedFile,
+            conflict_count: mres.conflict_count,
+            line_diff3_conflicts: mres.line_diff3_conflicts,
+            merged_content: Some(mres.merged_text),
+            semantic_hazards: hazards,
+          })
         }
       }
     }

@@ -35,6 +35,7 @@ jobs:
         run: |
           moon version --all
           moon check --target all --deny-warn
+          moon build --target all --deny-warn
           moon test --deny-warn
           moon fmt --check
           moon info

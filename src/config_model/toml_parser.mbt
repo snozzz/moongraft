@@ -779,6 +779,7 @@ fn parse_toml_int64(raw : String) -> Int64? {
       if chars[2] == '_' || chars[chars.length() - 1] == '_' {
         return None
       }
+      let max_int64 : Int64 = 9223372036854775807L
       let mut acc = 0L
       let mut prev_u = false
       for k = 2; k < chars.length(); k = k + 1 {
@@ -798,6 +799,12 @@ fn parse_toml_int64(raw : String) -> Int64? {
         if dv >= radix {
           return None
         }
+        // ConfigValue stores TOML integers as signed Int64.  Do the bound
+        // check before multiplying so an oversized literal cannot wrap and
+        // be reported as a successful merge.
+        if acc > (max_int64 - dv) / radix {
+          return None
+        }
         acc = acc * radix + dv
       }
       return Some(acc)
@@ -810,6 +817,8 @@ fn parse_toml_int64(raw : String) -> Int64? {
   if chars[idx] == '_' || chars[chars.length() - 1] == '_' {
     return None
   }
+  let max_int64 : Int64 = 9223372036854775807L
+  let min_int64 : Int64 = -9223372036854775807L - 1L
   let mut acc = 0L
   let mut prev_u = false
   for k = idx; k < chars.length(); k = k + 1 {
@@ -826,7 +835,19 @@ fn parse_toml_int64(raw : String) -> Int64? {
       return None
     }
     let d = (ch.to_int() - '0'.to_int()).to_int64()
-    acc = if neg { acc * 10L - d } else { acc * 10L + d }
+    if neg {
+      // Keep the accumulator negative so Int64.min_value can be represented
+      // exactly.  The limit is checked before the multiply/subtract.
+      if acc < (min_int64 + d) / 10L {
+        return None
+      }
+      acc = acc * 10L - d
+    } else {
+      if acc > (max_int64 - d) / 10L {
+        return None
+      }
+      acc = acc * 10L + d
+    }
   }
   Some(acc)
 }
@@ -904,6 +925,122 @@ fn is_valid_toml_float(raw : String) -> Bool {
 }
 
 ///|
+fn toml_is_digit_range(cs : Array[Char], start : Int32, count : Int32) -> Bool {
+  if start < 0 || count < 0 || start + count > cs.length() {
+    return false
+  }
+  for i = start; i < start + count; i = i + 1 {
+    if cs[i] < '0' || cs[i] > '9' {
+      return false
+    }
+  }
+  true
+}
+
+///|
+fn toml_digits_value(cs : Array[Char], start : Int32, count : Int32) -> Int32 {
+  let mut value = 0
+  for i = start; i < start + count; i = i + 1 {
+    value = value * 10 + cs[i].to_int() - '0'.to_int()
+  }
+  value
+}
+
+///|
+fn toml_is_leap_year(year : Int32) -> Bool {
+  year % 400 == 0 || (year % 4 == 0 && year % 100 != 0)
+}
+
+///|
+fn toml_valid_date(cs : Array[Char], start : Int32) -> Bool {
+  if !toml_is_digit_range(cs, start, 4) ||
+    start + 10 > cs.length() ||
+    cs[start + 4] != '-' ||
+    cs[start + 7] != '-' ||
+    !toml_is_digit_range(cs, start + 5, 2) ||
+    !toml_is_digit_range(cs, start + 8, 2) {
+    return false
+  }
+  let year = toml_digits_value(cs, start, 4)
+  let month = toml_digits_value(cs, start + 5, 2)
+  let day = toml_digits_value(cs, start + 8, 2)
+  // RFC 3339/TOML use a four-digit year and have no year zero.
+  if year == 0 || month < 1 || month > 12 || day < 1 {
+    return false
+  }
+  let days = if month == 2 {
+    if toml_is_leap_year(year) {
+      29
+    } else {
+      28
+    }
+  } else if month == 4 || month == 6 || month == 9 || month == 11 {
+    30
+  } else {
+    31
+  }
+  day <= days
+}
+
+///|
+fn toml_valid_time_end(
+  cs : Array[Char],
+  start : Int32,
+  allow_offset~ : Bool,
+) -> Int32? {
+  if start < 0 ||
+    start + 8 > cs.length() ||
+    cs[start + 2] != ':' ||
+    cs[start + 5] != ':' ||
+    !toml_is_digit_range(cs, start, 2) ||
+    !toml_is_digit_range(cs, start + 3, 2) ||
+    !toml_is_digit_range(cs, start + 6, 2) {
+    return None
+  }
+  let hour = toml_digits_value(cs, start, 2)
+  let minute = toml_digits_value(cs, start + 3, 2)
+  let second = toml_digits_value(cs, start + 6, 2)
+  if hour > 23 || minute > 59 || second > 59 {
+    return None
+  }
+  let mut pos = start + 8
+  // Optional fractional seconds.  At least one digit is required after '.'.
+  if pos < cs.length() && cs[pos] == '.' {
+    pos += 1
+    let fraction_start = pos
+    while pos < cs.length() && cs[pos] >= '0' && cs[pos] <= '9' {
+      pos += 1
+    }
+    if pos == fraction_start {
+      return None
+    }
+  }
+  if allow_offset {
+    if pos < cs.length() && (cs[pos] == 'Z' || cs[pos] == 'z') {
+      pos += 1
+    } else if pos < cs.length() && (cs[pos] == '+' || cs[pos] == '-') {
+      if pos + 6 > cs.length() ||
+        cs[pos + 3] != ':' ||
+        !toml_is_digit_range(cs, pos + 1, 2) ||
+        !toml_is_digit_range(cs, pos + 4, 2) {
+        return None
+      }
+      let offset_hour = toml_digits_value(cs, pos + 1, 2)
+      let offset_minute = toml_digits_value(cs, pos + 4, 2)
+      if offset_hour > 23 || offset_minute > 59 {
+        return None
+      }
+      pos += 6
+    }
+  }
+  if pos == cs.length() {
+    Some(pos)
+  } else {
+    None
+  }
+}
+
+///|
 fn looks_like_toml_datetime(raw : String) -> Bool {
   let cs : Array[Char] = []
   for c in raw {
@@ -912,28 +1049,23 @@ fn looks_like_toml_datetime(raw : String) -> Bool {
   let n = cs.length()
   // Local time `HH:MM:SS`
   if n >= 8 && cs[2] == ':' && cs[5] == ':' {
-    return cs[0] >= '0' &&
-      cs[0] <= '2' &&
-      cs[1] >= '0' &&
-      cs[1] <= '9' &&
-      cs[3] >= '0' &&
-      cs[3] <= '5' &&
-      cs[6] >= '0' &&
-      cs[6] <= '5'
+    match toml_valid_time_end(cs, 0, allow_offset=false) {
+      Some(_) => return true
+      None => return false
+    }
   }
   // Date or DateTime `YYYY-MM-DD...`
-  if n >= 10 && cs[4] == '-' && cs[7] == '-' {
-    for idx in [0, 1, 2, 3, 5, 6, 8, 9] {
-      if cs[idx] < '0' || cs[idx] > '9' {
-        return false
-      }
-    }
-    if n == 10 {
-      return true
-    }
-    let sep = cs[10]
-    if (sep == 'T' || sep == 't' || sep == ' ') && n >= 19 {
-      return cs[13] == ':' && cs[16] == ':'
+  if !toml_valid_date(cs, 0) {
+    return false
+  }
+  if n == 10 {
+    return true
+  }
+  let sep = cs[10]
+  if sep == 'T' || sep == 't' || sep == ' ' {
+    match toml_valid_time_end(cs, 11, allow_offset=true) {
+      Some(_) => return true
+      None => return false
     }
   }
   false
@@ -979,7 +1111,7 @@ fn insert_dotted_kv(
           Some(idx) => {
             let child = entries[idx].1
             match child {
-              Table(origin=child_origin, ..) =>
+              Table(origin=child_origin, ..) as child_table =>
                 match child_origin {
                   InlineSealed =>
                     return Err(
@@ -997,7 +1129,13 @@ fn insert_dotted_kv(
                         "Cannot reopen dotted-key table '\{seg}' from another scope (line \{line})",
                       )
                     }
-                  ImplicitSuper => ()
+                  // An implicit parent created by a previous header is still
+                  // available for normal child headers, but using it through
+                  // a dotted key makes that namespace a dotted-key table.
+                  // TOML then forbids reopening the same namespace with a
+                  // later `[table]` header.  Keep the origin so the header
+                  // validator can reject that otherwise-invalid merge.
+                  ImplicitSuper => child_table.origin = DottedInScope(scope_id)
                 }
               _ =>
                 return Err(

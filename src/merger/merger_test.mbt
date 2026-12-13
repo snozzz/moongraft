@@ -215,3 +215,98 @@ test "Cargo.toml inline table + parallel dependency sections merge cleanly" {
   assert_true(res.merged_text.contains("anyhow = \"1.0\""))
   assert_true(res.merged_text.contains("tokio = \"1.40\""))
 }
+
+///|
+test "YAML workflow step insertion at different positions is not silently duplicated" {
+  let base =
+    #|jobs:
+    #|  build:
+    #|    steps:
+    #|      - name: checkout
+    #|        run: echo checkout
+    #|      - name: test
+    #|        run: echo test
+    #|
+  let left =
+    #|jobs:
+    #|  build:
+    #|    steps:
+    #|      - name: lint
+    #|        run: echo lint
+    #|      - name: checkout
+    #|        run: echo checkout
+    #|      - name: test
+    #|        run: echo test
+    #|
+  let right =
+    #|jobs:
+    #|  build:
+    #|    steps:
+    #|      - name: checkout
+    #|        run: echo checkout
+    #|      - name: lint
+    #|        run: echo lint
+    #|      - name: test
+    #|        run: echo test
+    #|
+  let res = @merger.merge_3way(
+    base,
+    left,
+    right,
+    @merger.MergeOptions::for_language(@cst.Yaml),
+  )
+  assert_eq(res.conflict_count, 1)
+  assert_false(res.syntax_valid)
+  assert_true(res.merged_text.contains("<<<<<<< OURS"))
+}
+
+///|
+test "TOML fast-forward keeps exact valid branch text after the safety gate" {
+  let base = "[server]\nport = 8080\n"
+  let right = "# production\n[server]\nport = 9090\ntls = true\n"
+  let res = @merger.merge_3way(
+    base,
+    base,
+    right,
+    @merger.MergeOptions::for_language(@cst.Toml),
+  )
+  assert_eq(res.conflict_count, 0)
+  assert_true(res.syntax_valid)
+  assert_eq(res.merged_text, right)
+}
+
+///|
+test "TOML fast-forward rejects invalid branch instead of reporting clean" {
+  let base = "[server]\nport = 8080\n"
+  let invalid_right = "[server]\nsettings = { tls = true, }\n"
+  let res = @merger.merge_3way(
+    base,
+    base,
+    invalid_right,
+    @merger.MergeOptions::for_language(@cst.Toml),
+  )
+  assert_true(res.conflict_count > 0)
+  assert_false(res.syntax_valid)
+  assert_true(res.safety_fallback_used)
+  assert_true(res.merged_text.contains("<<<<<<<"))
+}
+
+///|
+test "TOML config gate remains mandatory when source verifier is disabled" {
+  let base = "[dependencies]\nlog = \"0.4\"\n"
+  let left = "[dependencies]\nlog = \"0.4\"\nserde = \"1.0\"\n"
+  let right = "[dependencies]\nlog = \"0.4\"\n\n[dependencies.serde]\nversion = \"1.0\"\n"
+  let defaults = @merger.MergeOptions::for_language(@cst.Toml)
+  let opts : @merger.MergeOptions = {
+    language: defaults.language,
+    style: defaults.style,
+    labels: defaults.labels,
+    enable_subline: defaults.enable_subline,
+    verify_syntax: false,
+  }
+  let res = @merger.merge_3way(base, left, right, opts)
+  assert_true(res.conflict_count > 0)
+  assert_false(res.syntax_valid)
+  assert_true(res.safety_fallback_used)
+  assert_true(res.merged_text.contains("<<<<<<<"))
+}

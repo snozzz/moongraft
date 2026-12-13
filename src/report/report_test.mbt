@@ -48,3 +48,15 @@ test "algebraic merge laws: idempotency, identity, and commutativity across full
     }
   }
 }
+
+///|
+test "Git merge-driver snippet uses only supported placeholders" {
+  let snippet = @report.generate_gitconfig_snippet()
+  assert_true(
+    snippet.contains(
+      "driver = moongraft merge %O %A %B -o %A -p %P -L ours -L base -L theirs",
+    ),
+  )
+  assert_false(snippet.contains("%X"))
+  assert_false(snippet.contains("%Y"))
+}

@@ -79,7 +79,7 @@ test "bench: 100-dependency package.json 3-way CST merge" (b : @bench.T) {
 }
 
 ///|
-test "bench: 16-scenario multi-language benchmark corpus" (b : @bench.T) {
+test "bench: 24-scenario multi-language benchmark corpus" (b : @bench.T) {
   b.bench(name="full_16case_corpus_eval", fn() {
     let s = @moongraft.evaluate_corpus()
     b.keep(s.moongraft_clean_on_resolvable)
