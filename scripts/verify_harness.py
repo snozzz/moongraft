@@ -497,7 +497,28 @@ def main() -> int:
         # 2. Verify new CLI subcommands (`validate-config`, `config-diff`, `cherry-pick`)
         bad_toml = tmp / "bad.toml"
         bad_toml.write_text('serde = { version = "1.0", }\n', encoding="utf-8")
-        assert run_cli(cli_cmd, ["validate-config", str(bad_toml)]).returncode != 0
+        bad_toml_run = run_cli(cli_cmd, ["validate-config", str(bad_toml)])
+        assert bad_toml_run.returncode == 1
+
+        no_date_offset = tmp / "no-date-offset.toml"
+        no_date_offset.write_text("value = 23:59:59.123+05:30\n", encoding="utf-8")
+        full_datetime_offset = tmp / "full-datetime-offset.toml"
+        full_datetime_offset.write_text(
+            "value = 2024-02-29 23:59:59.123+05:30\n", encoding="utf-8"
+        )
+        try:
+            tomllib.loads(no_date_offset.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError:
+            pass
+        else:
+            raise AssertionError("a local time cannot carry a timezone offset")
+        parsed_datetime = tomllib.loads(full_datetime_offset.read_text(encoding="utf-8"))
+        assert parsed_datetime["value"].year == 2024
+        assert parsed_datetime["value"].utcoffset().total_seconds() == 19_800
+        no_date_offset_run = run_cli(cli_cmd, ["validate-config", str(no_date_offset)])
+        full_datetime_run = run_cli(cli_cmd, ["validate-config", str(full_datetime_offset)])
+        assert no_date_offset_run.returncode == 1
+        assert full_datetime_run.returncode == 0
 
         good_toml_1 = tmp / "g1.toml"
         good_toml_2 = tmp / "g2.toml"

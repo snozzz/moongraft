@@ -157,7 +157,13 @@ Open `http://127.0.0.1:8000/` to compare the three inputs interactively. The bun
 
 ## Verification and safety regression
 
-The independent harness uses Python `json`, `tomllib`, and a duplicate-key-rejecting PyYAML loader to inspect clean output. It also checks conflict markers and CLI subcommands:
+The independent harness uses Python 3.11 or newer, `tomllib`, and PyYAML's duplicate-key-rejecting loader to inspect clean output. Check the parser dependency before running it:
+
+```bash
+python3 -c "import tomllib, yaml; print('Python TOML/YAML parsers ready')"
+```
+
+It also checks conflict markers and CLI subcommands:
 
 ```bash
 python3 scripts/verify_harness.py
