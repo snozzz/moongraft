@@ -40,7 +40,7 @@ CLI_JS = ROOT / "_build" / "js" / "release" / "build" / "cmd" / "main" / "main.j
 
 
 class StrictYamlLoader(yaml.SafeLoader):
-    """YAML 1.2 strict loader that rejects duplicate mapping keys instead of silently overwriting."""
+    """PyYAML SafeLoader with duplicate-key checks for the test corpus."""
 
 
 def _construct_strict_mapping(loader: StrictYamlLoader, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
@@ -108,10 +108,9 @@ MOON = find_moon()
 
 
 def get_cli_cmd() -> list[str]:
-    if not CLI_JS.exists():
-        if not MOON:
-            raise RuntimeError("CLI_JS missing and moon binary not found")
-        subprocess.run([MOON, "build", "--target", "js", "--release"], cwd=str(ROOT), check=True)
+    if not MOON:
+        raise RuntimeError("MoonBit is required to verify the current checkout")
+    subprocess.run([MOON, "build", "--target", "js", "--release"], cwd=ROOT, check=True, stdout=sys.stderr)
     return [NODE, str(CLI_JS)]
 
 
@@ -258,6 +257,16 @@ def assert_3way_semantic_conservation(
     if isinstance(vb, list) and isinstance(vl, list) and isinstance(vr, list) and isinstance(vm, list):
         kb, kl, kr, km = _keyed_list_map(vb), _keyed_list_map(vl), _keyed_list_map(vr), _keyed_list_map(vm)
         if kb is not None and kl is not None and kr is not None and km is not None:
+            # A dict comparison alone would accept a misplaced workflow step.
+            changed = False
+            for branch in (kl, kr):
+                if list(branch) != [key for key in kb if key in branch]:
+                    changed = True
+                    assert [key for key in branch if key in km] == [key for key in km if key in branch], (
+                        f"Lost branch ordering at {path}: {list(branch)} vs {list(km)}"
+                    )
+            if not changed:
+                assert [key for key in kb if key in km] == list(km), f"Unexpected reorder at {path}"
             assert_3way_semantic_conservation(kb, kl, kr, km, path)
             return
         # Multi-doc root stream (`$`) where each element is a YAML document
@@ -476,6 +485,25 @@ def generate_yaml_trial(rng: random.Random, t: int) -> tuple[str, str, str]:
     return base, left, right
 
 
+def check_script_merges(cli: list[str], tmp: Path) -> int:
+    """A hash at the content column is part of the script, including before the next item."""
+    checked = 0
+    for header in ("|", "|-", "|+", ">", ">-", ">+"):
+        for prefix in ("  - run: ", "  - name: build\n    run: "):
+            base = f"steps:\n{prefix}{header}\n      echo ok\n      # old\n\n  - run: end\n"
+            edited = base.replace("# old", "# new")
+            next_step = base.replace("run: end", "run: last")
+            expected = strict_yaml_load_all(edited.replace("run: end", "run: last"))
+            for left, right in ((edited, next_step), (next_step, edited)):
+                rc, output = run_moongraft_merge(cli, tmp, "steps.yml", base, left, right)
+                assert rc == 0 and exact_eq(strict_yaml_load_all(output), expected), (header, prefix, rc, output)
+                checked += 1
+            rc, output = run_moongraft_merge(cli, tmp, "steps.yml", base, edited, base.replace("# old", "# other"))
+            assert rc == 1 and all(s in output for s in ("<<<<<<<", "=======", ">>>>>>>", "# new", "# other")), output
+            checked += 1
+    return checked
+
+
 def main() -> int:
     cli_cmd = get_cli_cmd()
 
@@ -487,6 +515,8 @@ def main() -> int:
             'name = "verify/sandbox"\nversion = "0.1.0"\n', encoding="utf-8"
         )
         (mbt_sandbox / "moon.pkg").write_text("", encoding="utf-8")
+
+        script_checks = check_script_merges(cli_cmd, tmp)
 
         # 1. Built-in 24-scenario benchmark suite
         proc_suite = run_cli(cli_cmd, ["bench-suite", "--json"])
@@ -994,6 +1024,7 @@ def main() -> int:
         total_trials = toml_trials + yaml_trials + json_trials + mbt_trials
         summary = {
             "cli_backend": "js",
+            "yaml_script_checks": script_checks,
             "builtin_suite_cases": suite_data["total_cases"],
             "builtin_resolvable_passed": f"{suite_data['moongraft_clean_on_resolvable']}/{suite_data['expected_clean_cases']}",
             "builtin_true_conflicts_preserved": f"{suite_data['true_conflicts_preserved']}/{suite_data['expected_conflict_cases']}",

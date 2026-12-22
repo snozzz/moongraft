@@ -185,3 +185,28 @@ test "invalid TOML cannot be fast-forwarded, picked or added as a new file" {
   let plan = @moongraft.reconcile_workspaces({}, [{ "app.toml": bad }])
   assert_eq(plan.conflicted_files, 1)
 }
+
+///|
+test "nested YAML script data survives edits to the following step in either branch order" {
+  let base = "steps:\n  - run: |\n      hello\n      # a\n  - run: end\n"
+  let left = base.replace_all(old="# a", new="# b")
+  let right = base.replace_all(old="end", new="last")
+  let expected = left.replace_all(old="end", new="last")
+  for (l, r) in [(left, right), (right, left)] {
+    let result = @moongraft.merge(base, l, r, path="workflow.yml")
+    assert_true(result.is_clean())
+    assert_eq(result.merged_text, expected)
+  }
+  let picked = @moongraft.cherry_pick(base, left, right, path="workflow.yml")
+  assert_true(picked.is_clean())
+  assert_eq(picked.merged_text, expected)
+  let conflict = @moongraft.merge(
+    base,
+    left,
+    base.replace_all(old="# a", new="# c"),
+    path="workflow.yml",
+  )
+  assert_false(conflict.is_clean())
+  assert_true(conflict.merged_text.contains("# b"))
+  assert_true(conflict.merged_text.contains("# c"))
+}

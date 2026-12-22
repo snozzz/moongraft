@@ -694,10 +694,12 @@ fn verify_unkeyed_positional_edits(
   ar : Array[ConfigValue],
   am : Array[ConfigValue],
 ) -> Bool {
-  if ab.length() != al.length() ||
-    ab.length() != ar.length() ||
-    ab.length() != am.length() {
+  if ab.length() != al.length() || ab.length() != ar.length() {
     return true
+  }
+  // Two competing replacements must not become two separate insertions.
+  if ab.length() != am.length() {
+    return false
   }
   let b_tokens = canonical_sequence(ab)
   let l_tokens = canonical_sequence(al)
