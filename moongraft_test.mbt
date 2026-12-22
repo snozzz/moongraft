@@ -278,3 +278,48 @@ test "verify_config_merge fails closed on malformed input, unsupported formats a
     ).passed,
   )
 }
+
+///|
+test "invalid plain YAML cannot pass a clean fast-forward or a candidate audit" {
+  let good = "message: hello\n"
+  let bad = "message: build: release\n"
+  for (l, r) in [(good, bad), (bad, good), (bad, bad)] {
+    let result = @moongraft.merge(good, l, r, path="msg.yml")
+    assert_false(result.is_clean())
+    assert_true(result.merged_text.contains("<<<<<<<"))
+    assert_false(
+      @moongraft.verify_config_merge(good, l, r, bad, path="msg.yml").passed,
+    )
+  }
+  assert_false(
+    @moongraft.cherry_pick(good, bad, good, path="msg.yml").is_clean(),
+  )
+  assert_false(@moongraft.solve_conflicts(bad, path="msg.yml").is_clean())
+}
+
+///|
+test "verify-merge detects missing YAML paragraph breaks in both directions" {
+  for prefix in ["a:\n  - ", "a: ", "list:\n  - name: build\n    run: "] {
+    let b = prefix + "foo\n      bar\nother: 1\n"
+    let l = b.replace_all(old="foo\n", new="foo\n\n")
+    let r = b.replace_all(old="other: 1", new="other: 2")
+    let expected = l.replace_all(old="other: 1", new="other: 2")
+    for (left, right) in [(l, r), (r, l)] {
+      assert_false(
+        @moongraft.verify_config_merge(b, left, right, r, path="app.yaml").passed,
+      )
+      assert_true(
+        @moongraft.verify_config_merge(
+          b,
+          left,
+          right,
+          expected,
+          path="app.yaml",
+        ).passed,
+      )
+      let result = @moongraft.merge(b, left, right, path="app.yaml")
+      assert_true(result.is_clean())
+      assert_eq(result.merged_text, expected)
+    }
+  }
+}

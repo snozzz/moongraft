@@ -577,14 +577,24 @@ fn parse_yaml_mapping(
         } else {
           // Plain multiline continuation lines (without `:` or `- `)
           let cont_buf = StringBuilder()
-          while idx < n &&
-                !lines[idx].is_blank_or_comment &&
-                lines[idx].indent > map_indent &&
-                extract_yaml_key(lines[idx].trimmed) == None &&
-                !(lines[idx].trimmed == "-" ||
-                lines[idx].trimmed.has_prefix("- ")) {
-            cont_buf.write_string(lines[idx].raw)
-            idx += 1
+          while idx < n {
+            let mut next = idx
+            while next < n && lines[next].trimmed.is_empty() {
+              next += 1
+            }
+            if next == n ||
+              lines[next].is_blank_or_comment ||
+              lines[next].indent <= map_indent ||
+              extract_yaml_key(lines[next].trimmed) != None ||
+              lines[next].trimmed == "-" ||
+              lines[next].trimmed.has_prefix("- ") {
+              break
+            }
+            // Only consume the blank lines when another content line follows.
+            while idx <= next {
+              cont_buf.write_string(lines[idx].raw)
+              idx += 1
+            }
           }
           let c_txt = cont_buf.to_string()
           if !c_txt.is_empty() {
