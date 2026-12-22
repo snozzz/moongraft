@@ -633,222 +633,188 @@ fn canonical_sequence(items : Array[ConfigValue]) -> Array[String] {
 }
 
 ///|
-fn canonical_sequence_equal(
-  left : Array[String],
-  right : Array[String],
-) -> Bool {
-  if left.length() != right.length() {
-    return false
+/// The contents of each original slot after one branch's changes (None
+/// denotes deletion), plus insertions in the gaps before slots 0..length.
+priv struct SequenceEdits {
+  slots : Array[String?]
+  gaps : Map[Int32, Array[String]]
+}
+
+///|
+/// Align a branch on surviving, unique base values. We cannot assign an
+/// identity after a move, a deletion among duplicates, or a replacement of
+/// one span by a different number of values. Refuse those concurrent edits.
+fn align_sequence(
+  base : Array[String],
+  branch : Array[String],
+  positions : Map[String, Int32],
+) -> SequenceEdits? {
+  let slots : Array[String?] = Array::make(base.length(), None)
+  let gaps : Map[Int32, Array[String]] = Map([])
+  if base.length() == branch.length() {
+    for i, token in branch {
+      if token != base[i] && positions.contains(token) {
+        return None
+      }
+      slots[i] = Some(token)
+    }
+    return Some({ slots, gaps, })
   }
-  for i = 0; i < left.length(); i = i + 1 {
-    if left[i] != right[i] {
-      return false
+  if positions.length() != base.length() {
+    return None
+  }
+  let mut base_start = 0
+  let mut branch_start = 0
+  for j = 0; j <= branch.length(); j = j + 1 {
+    // The sentinel at EOF also checks trailing deletions and additions.
+    let anchor = if j == branch.length() {
+      base.length()
+    } else {
+      match positions.get(branch[j]) {
+        Some(i) => i
+        None => continue
+      }
+    }
+    if anchor < base_start {
+      return None
+    }
+    let removed = anchor - base_start
+    let added = j - branch_start
+    if added > 0 {
+      if removed == 0 {
+        gaps[anchor] = branch[branch_start:j].to_owned()
+      } else if removed == added {
+        for i = 0; i < added; i = i + 1 {
+          slots[base_start + i] = Some(branch[branch_start + i])
+        }
+      } else {
+        return None
+      }
+    }
+    if j < branch.length() {
+      slots[anchor] = Some(branch[j])
+      base_start = anchor + 1
+      branch_start = j + 1
     }
   }
-  true
+  Some({ slots, gaps, })
 }
 
 ///|
-fn canonical_multiset(items : Array[String]) -> @hashmap.HashMap[String, Int32] {
-  let out : @hashmap.HashMap[String, Int32] = @hashmap.HashMap([])
-  for item in items {
-    out.set(item, out.get(item).unwrap_or(0) + 1)
-  }
-  out
-}
-
-///|
-fn canonical_multiset_equal(
-  left : @hashmap.HashMap[String, Int32],
-  right : @hashmap.HashMap[String, Int32],
-) -> Bool {
-  let mut ok = true
-  left.each(fn(k, v) { if right.get(k).unwrap_or(0) != v { ok = false } })
-  right.each(fn(k, v) { if left.get(k).unwrap_or(0) != v { ok = false } })
-  ok
-}
-
-///|
-/// Project a sequence onto a multiset of values.  This gives a deterministic
-/// view of the values that survived a deletion on the other branch while still
-/// retaining their relative order.
-fn project_sequence_to_multiset(
-  sequence : Array[String],
-  target : @hashmap.HashMap[String, Int32],
-) -> Array[String] {
-  let remaining : @hashmap.HashMap[String, Int32] = @hashmap.HashMap([])
-  target.each(fn(k, v) { remaining.set(k, v) })
-  let out : Array[String] = []
-  for item in sequence {
-    let count = remaining.get(item).unwrap_or(0)
-    if count > 0 {
-      out.push(item)
-      remaining.set(item, count - 1)
-    }
-  }
-  out
-}
-
-///|
-fn string_sequence_is_subsequence(
-  expected : Array[String],
+/// Identical inserts at the same gap appear once. Distinct inserts may
+/// interleave, but must preserve branch order. A partially shared group
+/// would require guessing which copies to deduplicate.
+fn consume_insertions(
+  l : Array[String],
+  r : Array[String],
   candidate : Array[String],
-) -> Bool {
-  let mut next = 0
-  for item in candidate {
-    if next < expected.length() && expected[next] == item {
-      next += 1
+  start : Int32,
+) -> Int32? {
+  if l == r || l.is_empty() || r.is_empty() {
+    let group = if l.is_empty() { r } else { l }
+    for i, token in group {
+      if start + i >= candidate.length() || candidate[start + i] != token {
+        return None
+      }
+    }
+    return Some(start + group.length())
+  }
+  let seen : Map[String, Bool] = Map([])
+  for token in l {
+    seen[token] = true
+  }
+  for token in r {
+    if seen.contains(token) {
+      return None
     }
   }
-  next == expected.length()
-}
-
-///|
-/// When all branches retain the same array length and no branch reordered the
-/// multiset, validate value edits by position.  This catches two branches that
-/// replace the same scalar with different values, a conflict that a pure
-/// multiset check would otherwise accept as two additions.
-fn verify_unkeyed_positional_edits(
-  ab : Array[ConfigValue],
-  al : Array[ConfigValue],
-  ar : Array[ConfigValue],
-  am : Array[ConfigValue],
-) -> Bool {
-  if ab.length() != al.length() || ab.length() != ar.length() {
-    return true
-  }
-  // Two competing replacements must not become two separate insertions.
-  if ab.length() != am.length() {
-    return false
-  }
-  let b_tokens = canonical_sequence(ab)
-  let l_tokens = canonical_sequence(al)
-  let r_tokens = canonical_sequence(ar)
-  let left_reordered = canonical_multiset_equal(
-      canonical_multiset(b_tokens),
-      canonical_multiset(l_tokens),
-    ) &&
-    !canonical_sequence_equal(b_tokens, l_tokens)
-  let right_reordered = canonical_multiset_equal(
-      canonical_multiset(b_tokens),
-      canonical_multiset(r_tokens),
-    ) &&
-    !canonical_sequence_equal(b_tokens, r_tokens)
-  if left_reordered || right_reordered {
-    return true
-  }
-  for i = 0; i < ab.length(); i = i + 1 {
-    let left_changed = !ab[i].semantic_eq(al[i])
-    let right_changed = !ab[i].semantic_eq(ar[i])
-    if left_changed && right_changed && !al[i].semantic_eq(ar[i]) {
-      return false
+  let mut li = 0
+  let mut ri = 0
+  while li < l.length() || ri < r.length() {
+    let idx = start + li + ri
+    if idx >= candidate.length() {
+      return None
     }
-    let expected = if left_changed {
-      al[i]
-    } else if right_changed {
-      ar[i]
+    if li < l.length() && candidate[idx] == l[li] {
+      li += 1
+    } else if ri < r.length() && candidate[idx] == r[ri] {
+      ri += 1
     } else {
-      ab[i]
-    }
-    if !am[i].semantic_eq(expected) {
-      return false
+      return None
     }
   }
-  true
+  Some(start + li + ri)
 }
 
 ///|
-/// Compute the expected count for one scalar token.  If both branches changed
-/// the same token to different counts, the identity of the affected duplicate
-/// items is ambiguous, so the safe result is a conflict.
-fn expected_unkeyed_count(base : Int32, left : Int32, right : Int32) -> Int32? {
-  if base == 0 {
-    if left == right {
-      Some(left)
-    } else {
-      Some(left + right)
-    }
-  } else if left == base && right == base {
-    Some(base)
-  } else if left == base {
-    Some(right)
-  } else if right == base {
-    Some(left)
-  } else if left == right {
-    Some(left)
-  } else {
-    None
-  }
-}
-
-///|
-/// Check that an unkeyed array merge preserves counts, order of surviving
-/// values, and insertion positions.  Repeated scalar values are handled by
-/// occurrence counts and stable sequence projections.
+/// Only reached when both revisions diverge from the ancestor and each
+/// other. Check the entire proposed sequence, including ordering and counts.
 fn verify_unkeyed_array_conservation(
   ab : Array[ConfigValue],
   al : Array[ConfigValue],
   ar : Array[ConfigValue],
   am : Array[ConfigValue],
 ) -> Bool {
-  if !verify_unkeyed_positional_edits(ab, al, ar, am) {
-    return false
+  let base = canonical_sequence(ab)
+  let positions : Map[String, Int32] = Map([])
+  for i, token in base {
+    positions[token] = i
   }
-  let b_tokens = canonical_sequence(ab)
-  let l_tokens = canonical_sequence(al)
-  let r_tokens = canonical_sequence(ar)
-  let m_tokens = canonical_sequence(am)
-  let base_counts = canonical_multiset(b_tokens)
-  let left_counts = canonical_multiset(l_tokens)
-  let right_counts = canonical_multiset(r_tokens)
-  let actual_counts = canonical_multiset(m_tokens)
-  let left_reordered = canonical_multiset_equal(base_counts, left_counts) &&
-    !canonical_sequence_equal(b_tokens, l_tokens)
-  let right_reordered = canonical_multiset_equal(base_counts, right_counts) &&
-    !canonical_sequence_equal(b_tokens, r_tokens)
-  // An unkeyed scalar has no stable identity across a reorder. Combining that
-  // reorder with a value replacement on the other branch would guess which
-  // occurrence was edited. Reject the ambiguous candidate and let the merger
-  // emit a conflict marker.
-  if (left_reordered && !canonical_multiset_equal(base_counts, right_counts)) ||
-    (right_reordered && !canonical_multiset_equal(base_counts, left_counts)) {
-    return false
+  let left = match align_sequence(base, canonical_sequence(al), positions) {
+    Some(edits) => edits
+    None => return false
   }
-
-  let all_tokens : Array[String] = []
-  let seen : @hashmap.HashMap[String, Bool] = @hashmap.HashMap([])
-  for counts in [base_counts, left_counts, right_counts, actual_counts] {
-    counts.each(fn(k, _) {
-      if !seen.contains(k) {
-        seen.set(k, true)
-        all_tokens.push(k)
+  let right = match align_sequence(base, canonical_sequence(ar), positions) {
+    Some(edits) => edits
+    None => return false
+  }
+  // If the same new item was added at different positions there is no
+  // single safe insertion point. Duplicating it could run a step twice.
+  let insertion_points : Map[String, Int32] = Map([])
+  for gaps in [left.gaps, right.gaps] {
+    for gap, items in gaps {
+      for token in items {
+        if insertion_points.get(token).unwrap_or(gap) != gap {
+          return false
+        }
+        insertion_points[token] = gap
       }
-    })
-  }
-  for token in all_tokens {
-    let expected = match
-      expected_unkeyed_count(
-        base_counts.get(token).unwrap_or(0),
-        left_counts.get(token).unwrap_or(0),
-        right_counts.get(token).unwrap_or(0),
-      ) {
-      Some(v) => v
-      None => return false
     }
-    if expected < 0 || actual_counts.get(token).unwrap_or(0) != expected {
+  }
+  let candidate = canonical_sequence(am)
+  let mut next = 0
+  for i = 0; i <= base.length(); i = i + 1 {
+    if left.gaps.contains(i) || right.gaps.contains(i) {
+      next = match
+        consume_insertions(
+          left.gaps.get(i).unwrap_or([]),
+          right.gaps.get(i).unwrap_or([]),
+          candidate,
+          next,
+        ) {
+        Some(after) => after
+        None => return false
+      }
+    }
+    if i == base.length() {
+      break
+    }
+    let l = left.slots[i]
+    let r = right.slots[i]
+    let winner = if l == r || r == Some(base[i]) {
+      l
+    } else if l == Some(base[i]) {
+      r
+    } else {
+      // Includes deletion on one side and replacement on the other.
       return false
     }
+    if winner is Some(token) {
+      if next >= candidate.length() || candidate[next] != token {
+        return false
+      }
+      next += 1
+    }
   }
-
-  // Project each branch and the base onto values that survived in the merged
-  // result.  Every surviving branch subsequence must appear in the candidate
-  // in the same order.  This enforces insertion points and rejects a silent
-  // reorder even when the multiset is unchanged.
-  let projected_left = project_sequence_to_multiset(l_tokens, actual_counts)
-  let projected_right = project_sequence_to_multiset(r_tokens, actual_counts)
-  if !string_sequence_is_subsequence(projected_left, m_tokens) ||
-    !string_sequence_is_subsequence(projected_right, m_tokens) {
-    return false
-  }
-  true
+  next == candidate.length()
 }
