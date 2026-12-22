@@ -35,7 +35,7 @@ The config path is intentionally stricter than the generic source path:
 
 The TOML model tracks table ownership, implicit super-tables, dotted-key tables, explicit headers, array-of-tables, and sealed inline tables. It also validates the ranges used by the TOML date/time forms and the signed Int64 representation exposed by the public `ConfigValue` type.
 
-The YAML model preserves document boundaries and block-scalar content. Sequence comparison keeps identity, order, and insertion positions. A keyed sequence is not treated as an unordered map when order is part of the source change. When order and edits cannot be reconciled safely, the result can remain a conflict.
+The YAML model keeps document boundaries, scalar indentation and the physical line break at EOF. A line such as `# build` at the content column of a literal script counts as data. In a sequence the item parser keeps those lines until scalar parsing determines their meaning. An equal-length sequence of anonymous items can merge positionally when every slot has a unique winner. The resulting sequence must still pass the order and count checks. Sequence comparison keeps identity, order, and insertion positions. A keyed sequence is not treated as an unordered map when order is part of the source change. When order and edits cannot be reconciled safely, the result can remain a conflict.
 
 These checks protect the syntax and semantic cases implemented in this repository. They do not validate a deployment schema, a program's application-level constraints, or compilation of every supported source language.
 
@@ -44,6 +44,8 @@ These checks protect the syntax and semantic cases implemented in this repositor
 `MergeResult` exposes the merged text, conflict count, syntax status, and the line-diff conflict count. A clean result is usable only when `conflict_count == 0` and `syntax_valid` is true. The CLI uses status `0` for a clean result and a nonzero status when a conflict remains or a validation step fails. Git callers must pass `%O`, `%A`, `%B` in the documented order and must preserve the output when the status is nonzero.
 
 The public `merge` entry point, `cherry_pick`, `solve_conflicts`, workspace reconciliation, and the JavaScript bridge share the same safety expectations. Fast-forward paths are required to pass the same config checks as structural paths while preserving a valid branch byte-for-byte.
+
+`verify_config_merge` and the read-only `verify-merge` CLI take four documents. They run the same semantic parser and conservation check used to judge a candidate, without constructing a new merge. A one-sided change that disappears from a nested mapping is reported at the affected key path. Unkeyed sequence mismatches are reported at the sequence path. Unsupported languages are rejected. This operation cannot certify that a manually supplied resolution to conflicting scalar edits matches the author's intent.
 
 ## Verification workflow
 
