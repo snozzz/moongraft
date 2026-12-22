@@ -28,3 +28,8 @@ fn io_eprintln(text : String) -> Unit {
 fn maybe_init_browser_mode() -> Bool {
   false
 }
+
+///|
+fn io_set_failure() -> Unit {
+  @env.exit(1)
+}

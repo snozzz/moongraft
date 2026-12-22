@@ -327,8 +327,27 @@ fn flag_on(m : @argparse.Matches, key : String) -> Bool {
 ///|
 fn parse_lang_opt(m : @argparse.Matches) -> @cst.Language? {
   match first_val(m, "lang") {
-    Some(s) => @cst.Language::from_slug(s)
+    Some(s) =>
+      match @cst.Language::from_slug(s) {
+        Some(lang) => Some(lang)
+        None => {
+          io_eprintln("moongraft: unknown --lang '\{s}'")
+          @env.exit(2)
+        }
+      }
     None => None
+  }
+}
+
+///|
+fn parse_style(m : @argparse.Matches) -> @diff3.ConflictStyle {
+  let name = first_val(m, "style").unwrap_or("diff3")
+  match @diff3.ConflictStyle::from_str(name) {
+    Some(style) => style
+    None => {
+      io_eprintln("moongraft: unknown --style '\{name}'")
+      @env.exit(2)
+    }
   }
 }
 
@@ -427,8 +446,7 @@ fn run_merge_subcommand(sub : @argparse.Matches) -> Unit {
 
   let logical_path = first_val(sub, "path").unwrap_or(left_path)
   let lang_opt = parse_lang_opt(sub)
-  let style_str = first_val(sub, "style").unwrap_or("diff3")
-  let style = @diff3.ConflictStyle::from_str(style_str).unwrap_or(@diff3.Diff3)
+  let style = parse_style(sub)
 
   let labels = match sub.values.get("label") {
     Some(ls) =>
@@ -476,7 +494,7 @@ fn run_merge_subcommand(sub : @argparse.Matches) -> Unit {
 
   // Standard Git merge driver exit protocol: 0 = clean merge, 1 = conflicts remain
   if !result.is_clean() {
-    @env.exit(1)
+    io_set_failure()
   }
 }
 
@@ -491,8 +509,7 @@ fn run_solve_subcommand(sub : @argparse.Matches) -> Unit {
     }
   }
   let lang_opt = parse_lang_opt(sub)
-  let style_str = first_val(sub, "style").unwrap_or("diff3")
-  let style = @diff3.ConflictStyle::from_str(style_str).unwrap_or(@diff3.Diff3)
+  let style = parse_style(sub)
   let solved = @moongraft.solve_conflicts(
     src,
     path=file_path,
@@ -523,7 +540,7 @@ fn run_solve_subcommand(sub : @argparse.Matches) -> Unit {
   }
 
   if !solved.is_clean() {
-    @env.exit(1)
+    io_set_failure()
   }
 }
 
@@ -593,7 +610,7 @@ fn run_bench_suite_subcommand(sub : @argparse.Matches) -> Unit {
     io_print_raw(@report.render_suite_markdown(summary))
   }
   if !summary.all_assertions_passed {
-    @env.exit(1)
+    io_set_failure()
   }
 }
 
@@ -667,7 +684,7 @@ fn run_analyze_renames_subcommand(sub : @argparse.Matches) -> Unit {
   }
 
   if flag_on(sub, "fail_on_hazard") && !analysis.hazards.is_empty() {
-    @env.exit(1)
+    io_set_failure()
   }
 }
 
@@ -697,17 +714,13 @@ fn run_validate_config_subcommand(sub : @argparse.Matches) -> Unit {
     io_eprintln("INVALID (\{rep.language.slug()}): " + rep.errors.join("; "))
   }
   if !rep.valid {
-    @env.exit(1)
+    io_set_failure()
   }
 }
 
 ///|
 fn run_verify_merge_subcommand(sub : @argparse.Matches) -> Unit {
   let language = parse_lang_opt(sub)
-  if first_val(sub, "lang") != None && language == None {
-    io_eprintln("moongraft verify-merge: unknown --lang")
-    @env.exit(2)
-  }
   fn read_input(key : String) -> String {
     match io_read_file(first_val(sub, key).unwrap_or("")) {
       Ok(s) => s
@@ -740,7 +753,7 @@ fn run_verify_merge_subcommand(sub : @argparse.Matches) -> Unit {
     }
   }
   if !report.passed {
-    @env.exit(1)
+    io_set_failure()
   }
 }
 
@@ -793,7 +806,7 @@ fn run_config_diff_subcommand(sub : @argparse.Matches) -> Unit {
       }
     Err(msg) => {
       io_eprintln("moongraft config-diff: " + msg)
-      @env.exit(1)
+      io_set_failure()
     }
   }
 }
@@ -825,8 +838,7 @@ fn run_cherry_pick_subcommand(sub : @argparse.Matches) -> Unit {
     }
   }
   let logical_path = first_val(sub, "path").unwrap_or(target_p)
-  let style_str = first_val(sub, "style").unwrap_or("diff3")
-  let style = @diff3.ConflictStyle::from_str(style_str).unwrap_or(@diff3.Diff3)
+  let style = parse_style(sub)
   let patch = @moongraft.extract_patch(
     base_src,
     commit_src,
@@ -852,6 +864,6 @@ fn run_cherry_pick_subcommand(sub : @argparse.Matches) -> Unit {
     io_print_raw(j.stringify(indent=2) + "\n")
   }
   if !res.is_clean() {
-    @env.exit(1)
+    io_set_failure()
   }
 }
