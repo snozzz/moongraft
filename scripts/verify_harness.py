@@ -24,6 +24,7 @@ import copy
 import json
 import os
 import random
+import shlex
 import shutil
 import subprocess
 import sys
@@ -40,7 +41,7 @@ CLI_JS = ROOT / "_build" / "js" / "release" / "build" / "cmd" / "main" / "main.j
 
 
 class StrictYamlLoader(yaml.SafeLoader):
-    """YAML 1.2 strict loader that rejects duplicate mapping keys instead of silently overwriting."""
+    """PyYAML SafeLoader with duplicate-key checks for the test corpus."""
 
 
 def _construct_strict_mapping(loader: StrictYamlLoader, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
@@ -108,10 +109,9 @@ MOON = find_moon()
 
 
 def get_cli_cmd() -> list[str]:
-    if not CLI_JS.exists():
-        if not MOON:
-            raise RuntimeError("CLI_JS missing and moon binary not found")
-        subprocess.run([MOON, "build", "--target", "js", "--release"], cwd=str(ROOT), check=True)
+    if not MOON:
+        raise RuntimeError("MoonBit is required to verify the current checkout")
+    subprocess.run([MOON, "build", "--target", "js", "--release"], cwd=ROOT, check=True, stdout=sys.stderr)
     return [NODE, str(CLI_JS)]
 
 
@@ -163,15 +163,11 @@ def run_git_merge_file(
 
 def check_moonbit_compiles(mbt_dir: Path, merged_mbt_code: str) -> bool:
     if not MOON:
-        return True
+        raise RuntimeError("MoonBit compiler missing")
     (mbt_dir / "lib.mbt").write_text(merged_mbt_code, encoding="utf-8")
-    env = os.environ.copy()
-    if Path("/tmp/moon_home").exists() and "MOON_HOME" not in env:
-        env["MOON_HOME"] = "/tmp/moon_home"
     proc = subprocess.run(
         [MOON, "check"],
         cwd=str(mbt_dir),
-        env=env,
         capture_output=True,
         text=True,
         check=False,
@@ -258,6 +254,16 @@ def assert_3way_semantic_conservation(
     if isinstance(vb, list) and isinstance(vl, list) and isinstance(vr, list) and isinstance(vm, list):
         kb, kl, kr, km = _keyed_list_map(vb), _keyed_list_map(vl), _keyed_list_map(vr), _keyed_list_map(vm)
         if kb is not None and kl is not None and kr is not None and km is not None:
+            # A dict comparison alone would accept a misplaced workflow step.
+            changed = False
+            for branch in (kl, kr):
+                if list(branch) != [key for key in kb if key in branch]:
+                    changed = True
+                    assert [key for key in branch if key in km] == [key for key in km if key in branch], (
+                        f"Lost branch ordering at {path}: {list(branch)} vs {list(km)}"
+                    )
+            if not changed:
+                assert [key for key in kb if key in km] == list(km), f"Unexpected reorder at {path}"
             assert_3way_semantic_conservation(kb, kl, kr, km, path)
             return
         # Multi-doc root stream (`$`) where each element is a YAML document
@@ -476,6 +482,100 @@ def generate_yaml_trial(rng: random.Random, t: int) -> tuple[str, str, str]:
     return base, left, right
 
 
+def check_script_merges(cli: list[str], tmp: Path) -> int:
+    """A hash at the content column is part of the script, including before the next item."""
+    checked = 0
+    for header in ("|", "|-", "|+", ">", ">-", ">+"):
+        for prefix in ("  - run: ", "  - name: build\n    run: "):
+            base = f"steps:\n{prefix}{header}\n      echo ok\n      # old\n\n  - run: end\n"
+            edited = base.replace("# old", "# new")
+            next_step = base.replace("run: end", "run: last")
+            expected = strict_yaml_load_all(edited.replace("run: end", "run: last"))
+            for left, right in ((edited, next_step), (next_step, edited)):
+                rc, output = run_moongraft_merge(cli, tmp, "steps.yml", base, left, right)
+                assert rc == 0 and exact_eq(strict_yaml_load_all(output), expected), (header, prefix, rc, output)
+                checked += 1
+            rc, output = run_moongraft_merge(cli, tmp, "steps.yml", base, edited, base.replace("# old", "# other"))
+            assert rc == 1 and all(s in output for s in ("<<<<<<<", "=======", ">>>>>>>", "# new", "# other")), output
+            checked += 1
+    return checked
+
+
+def check_git_driver(cli: list[str], tmp: Path) -> None:
+    """Use Git's %O, %A, %B and %P on a real merge, without changing the user's Git config."""
+    repo = tmp / "driver"
+    repo.mkdir()
+    examples = ROOT / "examples/config-merge"
+    env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+
+    def git(*args: str, expected: int = 0) -> str:
+        proc = subprocess.run(["git", *args], cwd=repo, env=env, text=True, capture_output=True, timeout=30)
+        assert proc.returncode == expected, (args, proc.returncode, proc.stdout, proc.stderr)
+        return proc.stdout
+
+    git("init", "-b", "base")
+    git("config", "user.name", "MoonGraft Test")
+    git("config", "user.email", "test@example.invalid")
+    setup = run_cli(cli, ["setup"])
+    assert setup.returncode == 0
+    attrs, config = setup.stdout.split("# --- .gitconfig")
+    (repo / ".gitattributes").write_text(attrs, encoding="utf-8")
+    args = config.split("driver = moongraft ", 1)[1].strip()
+    git("config", "merge.moongraft.driver", f"{shlex.join(cli)} {args}")
+
+    def snapshot(side: str) -> None:
+        for ext in ("yml", "toml"):
+            shutil.copyfile(examples / f"{side}.{ext}", repo / f"test file.{ext}")
+        git("add", ".")
+        git("commit", "-m", side)
+
+    snapshot("base")
+    git("checkout", "-b", "left")
+    snapshot("left")
+    git("checkout", "-b", "right", "base")
+    snapshot("right")
+    git("checkout", "left")
+    git("merge", "--no-commit", "right", expected=1)
+    assert git("diff", "--name-only", "--diff-filter=U").splitlines() == ["test file.toml"]
+    config = (repo / "test file.toml").read_text(encoding="utf-8")
+    assert all(s in config for s in ("<<<<<<< ours", "||||||| base", "=======", ">>>>>>> theirs", "port", "timeout")), config
+    workflow = (repo / "test file.yml").read_text(encoding="utf-8")
+    assert strict_yaml_load_all(workflow) == [{"jobs": {"build": {"steps": [
+        {"run": "moon test\n# unit tests on wasm-gc\n"}, {"run": "moon build --release"}
+    ]}}}], workflow
+
+    def revisions(ext: str) -> list[str]:
+        return [str(examples / f"{side}.{ext}") for side in ("base", "left", "right")]
+
+    for ext, passed in (("yml", True), ("toml", False)):
+        inputs = revisions(ext)
+        candidate = repo / f"test file.{ext}"
+        before = candidate.read_bytes()
+        cmd = ["verify-merge", *inputs]
+        check = run_cli(cli, [*cmd, str(candidate), "--json"])
+        assert check.returncode == (0 if passed else 1), (check.stdout, check.stderr)
+        assert json.loads(check.stdout)["passed"] is passed
+        assert candidate.read_bytes() == before
+        # Using the right branch unchanged is syntactically valid but loses a left edit.
+        lost = run_cli(cli, [*cmd, inputs[2], "--json"])
+        path = "$.jobs.build.steps" if ext == "yml" else "$.service.http.port"
+        assert lost.returncode == 1 and path in json.loads(lost.stdout)["issues"][0], lost.stdout
+        assert run_cli(cli, [*cmd, str(candidate), "--lang", "unknown"]).returncode == 2
+        assert run_cli(cli, [*cmd, str(tmp / "missing")]).returncode == 2
+
+    inputs = revisions("toml")
+    resolved = tmp / "manual-result"
+    resolved.write_text("[service.http]\nport = 8080\ntimeout = 15\n[service.http.headers]\nenabled = true\n", encoding="utf-8")
+    assert tomllib.loads(resolved.read_text(encoding="utf-8"))["service"]["http"]["timeout"] == 15
+    for opts in (["--lang", "toml"], ["-p", "app.toml"]):
+        assert run_cli(cli, ["verify-merge", *inputs, str(resolved), *opts]).returncode == 0
+    broken = tmp / "broken.toml"
+    broken.write_bytes(b"v = '\xc3'\n")
+    before = broken.read_bytes()
+    bad = run_cli(cli, ["merge", inputs[0], str(broken), inputs[2], "-o", str(broken)])
+    assert bad.returncode == 2 and broken.read_bytes() == before
+
+
 def main() -> int:
     cli_cmd = get_cli_cmd()
 
@@ -487,6 +587,9 @@ def main() -> int:
             'name = "verify/sandbox"\nversion = "0.1.0"\n', encoding="utf-8"
         )
         (mbt_sandbox / "moon.pkg").write_text("", encoding="utf-8")
+
+        check_git_driver(cli_cmd, tmp)
+        script_checks = check_script_merges(cli_cmd, tmp)
 
         # 1. Built-in 24-scenario benchmark suite
         proc_suite = run_cli(cli_cmd, ["bench-suite", "--json"])
@@ -986,14 +1089,15 @@ def main() -> int:
             mbt_outs = list(pool.map(check_mbt_one, mbt_inputs))
 
         for t, out_mbt in mbt_outs:
-            if t % 12 == 0:
-                assert check_moonbit_compiles(mbt_sandbox, out_mbt), (
-                    f"MoonBit fuzz trial {t} failed `moon check`:\n{out_mbt}"
-                )
+            assert check_moonbit_compiles(mbt_sandbox, out_mbt), (
+                f"MoonBit fuzz trial {t} failed `moon check`:\n{out_mbt}"
+            )
 
         total_trials = toml_trials + yaml_trials + json_trials + mbt_trials
         summary = {
             "cli_backend": "js",
+            "yaml_script_checks": script_checks,
+            "git_driver_and_verify_merge": "passed",
             "builtin_suite_cases": suite_data["total_cases"],
             "builtin_resolvable_passed": f"{suite_data['moongraft_clean_on_resolvable']}/{suite_data['expected_clean_cases']}",
             "builtin_true_conflicts_preserved": f"{suite_data['true_conflicts_preserved']}/{suite_data['expected_conflict_cases']}",
@@ -1011,4 +1115,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Run without -O. Verification requires assertions.")
     raise SystemExit(main())

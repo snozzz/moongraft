@@ -8,6 +8,23 @@ MoonGraft is a pure MoonBit library and CLI for syntax-aware three-way merges of
 
 For JSON, TOML, and YAML, a candidate clean result is checked by a strict parser and a three-way conservation pass. An invalid or lossy candidate must remain a conflict. These checks cover the syntax and cases implemented in this repository. They do not claim complete support for every feature in every language specification and do not replace compilers, schemas, or application tests.
 
+**[中文复核指南](docs/config-merge-verification.zh-CN.md)** · [December changes](CHANGELOG.md) · [Runnable YAML and TOML inputs](examples/config-merge)
+
+## Check an existing merge
+
+A syntactically valid workflow can still lose a step. Run these commands from a checkout with MoonBit and Node.js. The first command combines edits to two adjacent steps. The next two check a complete merge and a deliberately incomplete one.
+
+```bash
+cli=./scripts/moongraft-cli.sh
+d=examples/config-merge
+"$cli" merge "$d/base.yml" "$d/left.yml" "$d/right.yml" -o _build/result.yml
+"$cli" verify-merge "$d/base.yml" "$d/left.yml" "$d/right.yml" _build/result.yml --json
+# Expected exit 1. Using only the right revision loses the script edit.
+"$cli" verify-merge "$d/base.yml" "$d/left.yml" "$d/right.yml" "$d/right.yml" --json
+```
+
+The first report has `passed: true`. The second names `$.jobs.build.steps`. The read-only `verify-merge` command takes `BASE LEFT RIGHT CANDIDATE`, detects the format from the candidate extension, and accepts `-p app.yaml` or `--lang yaml` for temporary paths. Run `./demo.sh` to check both outcomes and a TOML conflict automatically.
+
 ## Install and run
 
 ### Reproduce the source checkout
@@ -33,15 +50,15 @@ The full demo script also runs the script-mode example and, when Node.js is avai
 Use `moon add` when consuming a registry release. Pin the candidate release only after it is listed by the registry:
 
 ```bash
-# Run after snozzz/moongraft 0.3.1 is published:
-moon add snozzz/moongraft@0.3.1
+# Run after snozzz/moongraft 0.4.0 is published:
+moon add snozzz/moongraft@0.4.0
 ```
 
 Without a version suffix, MoonBit selects the version available under the registry's normal resolution rules. A registry package and a Git checkout can be at different revisions, so record the selected version when reporting a result.
 
 ## Public library
 
-Import `"snozzz/moongraft"` in `moon.pkg` and use `merge`, `solve_conflicts`, `structural_diff`, `validate_config`, `semantic_config_diff`, `extract_patch`, `apply_patch`, `cherry_pick`, `analyze_renames`, or `reconcile_workspaces`.
+Import `"snozzz/moongraft"` in `moon.pkg` and use `merge`, `solve_conflicts`, `structural_diff`, `validate_config`, `verify_config_merge`, `semantic_config_diff`, `extract_patch`, `apply_patch`, `cherry_pick`, `analyze_renames`, or `reconcile_workspaces`.
 
 The examples below are compiled by `moon test --deny-warn` as part of this README:
 
@@ -58,6 +75,22 @@ test "readme quickstart: merge parallel package.json edits" {
   inspect(result.syntax_valid, content="true")
   assert_true(result.merged_text.contains("\"zod\": \"^3.23.8\""))
   assert_true(result.merged_text.contains("\"vite\": \"^6.0.0\""))
+}
+
+///|
+test "a well-formed YAML candidate can still omit the left edit" {
+  let base = "port: 80\nmode: dev\n"
+  let left = "port: 443\nmode: dev\n"
+  let right = "port: 80\nmode: prod\n"
+  let audit = @moongraft.verify_config_merge(
+    base,
+    left,
+    right,
+    right,
+    path="app.yaml",
+  )
+  assert_false(audit.passed)
+  assert_true(audit.issues[0].contains("$.port"))
 }
 
 ///|
@@ -141,7 +174,9 @@ The helper builds the JavaScript target when needed. Set `-p` to the logical pat
 ./scripts/moongraft-cli.sh setup
 ```
 
-Exit status `0` means the command produced a clean result. A nonzero status means that a conflict remains or validation failed. Git callers must preserve and review conflict markers on a nonzero status. `setup` prints the `.gitattributes` and Git configuration snippets for review before installation.
+For `merge`, `cherry-pick` and `verify-merge`, status `0` means success. Status `1` means an unresolved merge or a rejected candidate. Status `2` indicates an argument, I/O or UTF-8 decoding error. A decoding failure leaves the destination untouched. With `--json`, check the exit code as well as the report.
+
+`setup` prints the Git configuration for review. Its command assumes `moongraft` is on `PATH`. A checkout can instead use the absolute path to `scripts/moongraft-cli.sh`. Keep the argument order `%O %A %B -o %A -p %P`. The harness installs the generated driver in an isolated test repository and checks both the Git index and the resulting files.
 
 ## Browser workbench
 
@@ -169,9 +204,13 @@ It also checks conflict markers and CLI subcommands:
 python3 scripts/verify_harness.py
 ```
 
+CI also runs `scripts/check_toml_corpus.py` against a pinned revision of [toml-lang/toml-test](https://github.com/toml-lang/toml-test/tree/96fd088448ec0f4d9f061c730ed7854399c46faf) (MIT). The fixtures are fetched separately. The check compares acceptance, rejection and byte preservation on identical merges. It does not compare the complete decoded value tree against the upstream JSON files.
+
 The stable TOML namespace-reopen regression, invalid date/time and Int64 examples, ordered YAML sequence case, and expected statuses are documented in [docs/config-merge-verification.zh-CN.md](docs/config-merge-verification.zh-CN.md). The current architecture and support boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md), with release notes in [CHANGELOG.md](CHANGELOG.md).
 
 ## Scope and references
+
+The original `PROPOSAL.md` is a historical design document. Current parser coverage and limitations are described here and in the verification guide. JSON and JSONC share a parser that permits comments and trailing commas. YAML support targets common workflows and configuration files. Comments outside scalar content and presentation-only edits are outside the semantic comparison.
 
 The current implementation includes frontends for MoonBit and its manifests, JSON/JSONC, TOML, YAML, TypeScript/JavaScript, Python, Rust, Go, and C/C++. It intentionally does not load foreign `tree-sitter` grammars or expand C preprocessor macros. The configuration parser follows the covered portions of the [TOML 1.0.0 specification](https://toml.io/en/v1.0.0) and [YAML 1.2.2 specification](https://yaml.org/spec/1.2.2/).
 

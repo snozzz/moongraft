@@ -1,0 +1,7 @@
+jobs:
+  build:
+    steps:
+      - run: |
+          moon test
+          # unit tests on wasm-gc
+      - run: moon build

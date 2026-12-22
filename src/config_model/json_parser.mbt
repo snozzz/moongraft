@@ -86,6 +86,53 @@ fn JsonCur::skip_ws(self : JsonCur) -> Result[Unit, String] {
 }
 
 ///|
+fn json_hex_unit(cur : JsonCur) -> Result[Int32, String] {
+  let mut code = 0
+  for _i = 0; _i < 4; _i = _i + 1 {
+    let digit = match cur.peek() {
+      Some(ch) => hex_val(ch)
+      None => None
+    }
+    match digit {
+      Some(d) => code = (code << 4) | d
+      None => return Err("Invalid \\uXXXX escape (line \{cur.line})")
+    }
+    cur.advance()
+  }
+  Ok(code)
+}
+
+///|
+/// A supplementary scalar uses a UTF-16 pair. Replacing halves with U+FFFD
+/// would conflate unrelated configuration keys and values.
+fn json_unicode_scalar(cur : JsonCur) -> Result[Char, String] {
+  let first = match json_hex_unit(cur) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let code = if first >= 0xd800 && first <= 0xdbff {
+    if cur.peek() != Some('\\') || cur.peek(delta=1) != Some('u') {
+      return Err("Missing low surrogate (line \{cur.line})")
+    }
+    cur.advance(count=2)
+    let second = match json_hex_unit(cur) {
+      Ok(v) => v
+      Err(e) => return Err(e)
+    }
+    if second < 0xdc00 || second > 0xdfff {
+      return Err("Invalid low surrogate (line \{cur.line})")
+    }
+    0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
+  } else {
+    first
+  }
+  match code.to_char() {
+    Some(ch) => Ok(ch)
+    None => Err("Invalid Unicode scalar (line \{cur.line})")
+  }
+}
+
+///|
 fn parse_json_string(cur : JsonCur) -> Result[String, String] {
   cur.advance() // '"'
   let buf = StringBuilder()
@@ -137,26 +184,9 @@ fn parse_json_string(cur : JsonCur) -> Result[String, String] {
         }
         Some('u') => {
           cur.advance()
-          let mut code = 0
-          for _k = 0; _k < 4; _k = _k + 1 {
-            match cur.peek() {
-              Some(hc) =>
-                match hex_val(hc) {
-                  Some(v) => {
-                    code = (code << 4) | v
-                    cur.advance()
-                  }
-                  None =>
-                    return Err(
-                      "Invalid \\uXXXX escape in JSON string (line \{cur.line})",
-                    )
-                }
-              None => return Err("Unexpected EOF in JSON unicode escape")
-            }
-          }
-          match code.to_char() {
-            Some(uc) => buf.write_char(uc)
-            None => buf.write_char('\u{fffd}')
+          match json_unicode_scalar(cur) {
+            Ok(uc) => buf.write_char(uc)
+            Err(e) => return Err(e)
           }
         }
         _ => return Err("Invalid escape in JSON string (line \{cur.line})")
@@ -310,6 +340,13 @@ fn parse_json_val(cur : JsonCur) -> Result[ConfigValue, String] {
       } else if tok == "null" {
         Ok(NullVal)
       } else {
+        if tok.has_prefix("+") ||
+          tok.contains("_") ||
+          tok.has_prefix("0x") ||
+          tok.has_prefix("0o") ||
+          tok.has_prefix("0b") {
+          return Err("Invalid JSON number (line \{cur.line})")
+        }
         match parse_toml_int64(tok) {
           Some(n) => Ok(IntVal(n))
           None =>

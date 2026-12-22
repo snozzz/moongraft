@@ -63,7 +63,7 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Ensure PyYAML is available for YAML 1.2 differential oracle
+      - name: Ensure PyYAML is available for independent workflow checks
         run: |
           python3 -c "import yaml" 2>/dev/null || (sudo apt-get update && sudo apt-get install -y python3-yaml)
 
@@ -71,3 +71,14 @@ jobs:
         run: |
           ./demo.sh
           python3 scripts/verify_harness.py
+
+      - name: Fetch TOML conformance fixtures
+        uses: actions/checkout@v4
+        with:
+          repository: toml-lang/toml-test
+          ref: 96fd088448ec0f4d9f061c730ed7854399c46faf
+          path: _build/toml-test
+          persist-credentials: false
+
+      - name: Check TOML 1.0 validation and identical-input merges
+        run: python3 scripts/check_toml_corpus.py _build/toml-test

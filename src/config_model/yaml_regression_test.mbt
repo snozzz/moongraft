@@ -150,3 +150,107 @@ test "YAML keyed sequence conservation rejects lost insertion position" {
   )
   assert_false(ok)
 }
+
+///|
+test "block scalars distinguish EOF, blank lines, indentation and paragraph breaks" {
+  for
+    (raw, expected) in [
+      ("|\n  hello", "hello"),
+      ("|\r\n  hello\r\n", "hello\n"),
+      ("|+\n\n\n", "\n\n"),
+      ("|+\n  echo\n\n\n", "echo\n\n\n"),
+      ("|\n  hello\n   \n", "hello\n \n"),
+      ("|\n  hello\n # outside\n", "hello\n"),
+      ("|-\n  \tkeep tab\n", "\tkeep tab"),
+      (">\n  one\n\n  two\n", "one\ntwo\n"),
+      (
+        ">-\n\n  one\n\n\n  two\n    code\n  three\n", "\none\n\ntwo\n  code\nthree",
+      ),
+      (">+\n  one\n  two\n\n", "one two\n\n"),
+    ] {
+    assert_eq(
+      @config_model.parse_yaml_strict("script: " + raw),
+      Ok(MapVal([("script", StrVal(expected))])),
+    )
+  }
+}
+
+///|
+test "a sequence item owns its block body including hash-prefixed text and trailing newlines" {
+  let source = "steps:\n  - run: |+\n      echo ok\n      # keep\n\n  - |\n    # also data\n  - |\n"
+  let items : @config_model.ConfigValue = ArrayVal([
+    MapVal([("run", StrVal("echo ok\n# keep\n\n"))]),
+    StrVal("# also data\n"),
+    StrVal(""),
+  ])
+  assert_eq(
+    @config_model.parse_yaml_strict(source),
+    Ok(MapVal([("steps", items)])),
+  )
+}
+
+///|
+test "conservation observes nested script changes and final line termination" {
+  for
+    (old, changed) in [
+      ("items:\n  - |\n    # old\n", "items:\n  - |\n    # new\n"),
+      ("script: |\n  x\n", "script: |\n  x"),
+      ("script: |+\n\n", "script: |+\n\n\n"),
+      ("steps:\n  - run: |+\n      x\n\n", "steps:\n  - run: |+\n      x\n\n\n"),
+    ] {
+    let (ok, _) = @config_model.verify_3way_config_conservation(
+      old,
+      changed,
+      old,
+      old,
+      @cst.Yaml,
+    )
+    assert_false(ok)
+  }
+}
+
+///|
+test "quoted merge keys are data and never silently flattened" {
+  let nested : @config_model.ConfigValue = MapVal([("x", IntVal(1L))])
+  for source in ["'<<': {x: 1}\n", "{\"<<\": {x: 1}}\n"] {
+    assert_eq(
+      @config_model.parse_yaml_strict(source),
+      Ok(MapVal([("<<", nested)])),
+    )
+  }
+  for
+    bad in [
+      "<<: {x: 1}\n<<: {y: 2}\n", "{<<: {x: 1}, <<: {y: 2}}\n", "'<<': 1\n\"<<\": 2\n",
+    ] {
+    assert_true(@config_model.parse_yaml_strict(bad) is Err(_))
+  }
+}
+
+///|
+test "malformed flow entries, invalid block headers and trailing document data are not discarded" {
+  for
+    bad in [
+      "x: [one,,two]\n", "x: {,a: b}\n", "x: |0\n  data\n", "x: |++\n", "x: 'a'b'\n",
+      "x: 1\n... lost\n", "x: 1\n...\ny: 2\n", "x: a\u{00}b\n",
+    ] {
+    assert_true(@config_model.parse_yaml_strict(bad) is Err(_))
+  }
+  assert_true(
+    @config_model.parse_yaml_strict(
+      "x: [one, two,]\n... # end\n---\ny: 'it''s ok'\n",
+    )
+    is Ok(_),
+  )
+}
+
+///|
+test "concurrent replacements of an anonymous item cannot be concatenated" {
+  let (ok, _) = @config_model.verify_3way_config_conservation(
+    "steps: [old]\n",
+    "steps: [left]\n",
+    "steps: [right]\n",
+    "steps: [left, right]\n",
+    @cst.Yaml,
+  )
+  assert_false(ok)
+}

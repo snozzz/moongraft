@@ -45,8 +45,18 @@ pub fn diff_config_values(
 
 ///|
 fn join_path(prefix : String, seg : String) -> String {
-  let escaped = if seg.contains(".") || seg.contains(" ") || seg.contains("/") {
-    "\"" + seg + "\""
+  let escaped = if seg.is_empty() ||
+    seg.contains(".") ||
+    seg.contains(" ") ||
+    seg.contains("/") ||
+    seg.contains("[") ||
+    seg.contains("]") ||
+    seg.contains("\"") ||
+    seg.contains("\\") ||
+    seg.contains("\n") ||
+    seg.contains("\t") ||
+    seg.contains("\r") {
+    StrVal(seg).canonical_repr()
   } else {
     seg
   }
@@ -140,13 +150,8 @@ fn collect_diff(
 }
 
 ///|
-/// Verify 3-way semantic modification conservation for structured configs (`Json`, `Toml`, `Yaml`).
-/// Guarantees:
-/// 1. `merged_src` is 100% syntactically & semantically valid according to the target specification.
-/// 2. Zero silent modification loss: every path addition, modification, or deletion in `left_src`
-///    and `right_src` relative to `base_src` is faithfully preserved in `merged_src`.
-/// 3. Zero hallucinated scalar splicing: concurrent incompatible edits to the same scalar/type
-///    are rejected so the caller safely emits a conflict!
+/// Parse all four configurations and compare supported semantic values.
+/// Non-config source languages skip this stage of the structural merger.
 pub fn verify_3way_config_conservation(
   base_src : String,
   left_src : String,
@@ -452,6 +457,23 @@ fn check_keyed_array_conservation(
 }
 
 ///|
+/// An unchanged side can short-circuit a whole subtree. When that subtree
+/// differs, report the affected paths rather than just the document root.
+fn check_expected_value(
+  path : String,
+  expected : ConfigValue,
+  actual : ConfigValue,
+  reason : String,
+  issues : Array[String],
+) -> Unit {
+  if !expected.semantic_eq(actual) {
+    for change in diff_config_values(expected, actual, prefix=path) {
+      issues.push(reason + " at " + change.path)
+    }
+  }
+}
+
+///|
 fn check_conservation_node(
   path : String,
   vb : ConfigValue,
@@ -461,21 +483,19 @@ fn check_conservation_node(
   issues : Array[String],
 ) -> Unit {
   if vl.semantic_eq(vr) {
-    if !vm.semantic_eq(vl) {
-      issues.push("Identical branch value altered at \{path}")
-    }
+    check_expected_value(path, vl, vm, "Identical branch value altered", issues)
     return
   }
   if vb.semantic_eq(vl) {
-    if !vm.semantic_eq(vr) {
-      issues.push("Right branch modification lost or altered at \{path}")
-    }
+    check_expected_value(
+      path, vr, vm, "Right branch modification lost or altered", issues,
+    )
     return
   }
   if vb.semantic_eq(vr) {
-    if !vm.semantic_eq(vl) {
-      issues.push("Left branch modification lost or altered at \{path}")
-    }
+    check_expected_value(
+      path, vl, vm, "Left branch modification lost or altered", issues,
+    )
     return
   }
 
@@ -694,10 +714,12 @@ fn verify_unkeyed_positional_edits(
   ar : Array[ConfigValue],
   am : Array[ConfigValue],
 ) -> Bool {
-  if ab.length() != al.length() ||
-    ab.length() != ar.length() ||
-    ab.length() != am.length() {
+  if ab.length() != al.length() || ab.length() != ar.length() {
     return true
+  }
+  // Two competing replacements must not become two separate insertions.
+  if ab.length() != am.length() {
+    return false
   }
   let b_tokens = canonical_sequence(ab)
   let l_tokens = canonical_sequence(al)

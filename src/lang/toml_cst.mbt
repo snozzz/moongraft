@@ -145,7 +145,7 @@ pub fn parse_toml_cst(source : String) -> @cst.CstNode {
         match sc.peek() {
           Some('\n') | Some('\r') | Some('#') => break
           Some('"') | Some('\'') => {
-            let _ = sc.scan_quoted_string()
+            let _ = skip_toml_string(sc)
           }
           _ => sc.advance()
         }
@@ -295,7 +295,7 @@ fn parse_toml_kv(
     match sc.peek() {
       Some('=') | Some('\n') | Some('\r') => break
       Some('"') | Some('\'') => {
-        let _ = sc.scan_quoted_string()
+        let _ = skip_toml_string(sc)
       }
       _ => sc.advance()
     }
@@ -359,12 +359,74 @@ fn parse_toml_kv(
 }
 
 ///|
+/// Scan a quoted TOML token without interpreting it. Literal strings never
+/// escape backslashes. A multiline closing run can include two data quotes.
+fn skip_toml_string(sc : Scanner) -> Bool {
+  let quote = sc.peek().unwrap()
+  let multi = sc.peek(delta=1) == Some(quote) && sc.peek(delta=2) == Some(quote)
+  sc.advance(count=if multi { 3 } else { 1 })
+  while !sc.is_eof() {
+    let ch = sc.peek().unwrap()
+    if ch == quote {
+      if !multi {
+        sc.advance()
+        return true
+      }
+      let start = sc.pos
+      while sc.peek() == Some(quote) {
+        sc.advance()
+      }
+      if sc.pos - start >= 3 {
+        return sc.pos - start <= 5
+      }
+    } else if ch == '\\' && quote == '"' {
+      sc.advance(count=2)
+    } else if !multi && (ch == '\n' || ch == '\r') {
+      return false
+    } else {
+      sc.advance()
+    }
+  }
+  false
+}
+
+///|
+/// Arrays can contain inline tables, nested arrays and multiline strings.
+fn skip_toml_collection(sc : Scanner) -> Bool {
+  let stack : Array[Char] = []
+  while !sc.is_eof() {
+    let ch = sc.peek().unwrap()
+    match ch {
+      '"' | '\'' => if !skip_toml_string(sc) { return false }
+      '#' => {
+        let _ = sc.consume_to_eol(include_newline=true)
+      }
+      '[' | '{' => {
+        stack.push(if ch == '[' { ']' } else { '}' })
+        sc.advance()
+      }
+      ']' | '}' => {
+        sc.advance()
+        if stack.pop() != Some(ch) {
+          return false
+        }
+        if stack.is_empty() {
+          return true
+        }
+      }
+      _ => sc.advance()
+    }
+  }
+  false
+}
+
+///|
 fn parse_toml_value(sc : Scanner, ids : IdGen) -> @cst.CstNode {
   match sc.peek() {
     Some('{') => parse_toml_inline_table(sc, ids)
     Some('[') => {
       let s = sc.pos
-      let ok = sc.skip_balanced_group(allow_hash_comment=true)
+      let ok = skip_toml_collection(sc)
       @cst.CstNode::leaf(
         id=ids.alloc(),
         @cst.ArrayNode,
@@ -374,40 +436,13 @@ fn parse_toml_value(sc : Scanner, ids : IdGen) -> @cst.CstNode {
     }
     Some('"') | Some('\'') => {
       let s = sc.pos
-      if sc.starts_with("\"\"\"") || sc.starts_with("'''") {
-        let delim = sc.slice_chars(sc.pos, sc.pos + 3)
-        sc.advance(count=3)
-        let mut closed = false
-        while !sc.is_eof() {
-          if sc.starts_with(delim) {
-            sc.advance(count=3)
-            while sc.peek() == Some(delim[0].to_char().unwrap_or('"')) {
-              sc.advance()
-            }
-            closed = true
-            break
-          }
-          if delim == "\"\"\"" && sc.peek() == Some('\\') {
-            sc.advance(count=2)
-          } else {
-            sc.advance()
-          }
-        }
-        @cst.CstNode::leaf(
-          id=ids.alloc(),
-          @cst.StringLiteral,
-          sc.slice_chars(s, sc.pos),
-          has_error=!closed,
-        )
-      } else {
-        let (raw, _, closed) = sc.scan_quoted_string()
-        @cst.CstNode::leaf(
-          id=ids.alloc(),
-          @cst.StringLiteral,
-          raw,
-          has_error=!closed,
-        )
-      }
+      let closed = skip_toml_string(sc)
+      @cst.CstNode::leaf(
+        id=ids.alloc(),
+        @cst.StringLiteral,
+        sc.slice_chars(s, sc.pos),
+        has_error=!closed,
+      )
     }
     _ => {
       let s = sc.pos
@@ -477,7 +512,7 @@ fn parse_toml_inline_table(sc : Scanner, ids : IdGen) -> @cst.CstNode {
       match sc.peek() {
         Some('=') | Some('}') | Some(',') | Some('\n') => break
         Some('"') | Some('\'') => {
-          let _ = sc.scan_quoted_string()
+          let _ = skip_toml_string(sc)
         }
         _ => sc.advance()
       }
@@ -516,13 +551,13 @@ fn parse_toml_inline_table(sc : Scanner, ids : IdGen) -> @cst.CstNode {
       match sc.peek() {
         Some(',') | Some('}') | Some('\n') => break
         Some('[') | Some('{') => {
-          let ok = sc.skip_balanced_group(allow_hash_comment=true)
+          let ok = skip_toml_collection(sc)
           if !ok {
             has_err = true
           }
         }
         Some('"') | Some('\'') => {
-          let (_, _, ok) = sc.scan_quoted_string()
+          let ok = skip_toml_string(sc)
           if !ok {
             has_err = true
           }

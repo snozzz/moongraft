@@ -2,6 +2,7 @@
 package "snozzz/moongraft"
 
 import {
+  "moonbitlang/core/json",
   "snozzz/moongraft/src/config_model",
   "snozzz/moongraft/src/cst",
   "snozzz/moongraft/src/diff3",
@@ -41,9 +42,17 @@ pub fn structural_diff(String, String, path? : StringView, language? : @cst.Lang
 
 pub fn validate_config(String, path? : StringView, language? : @cst.Language?) -> @config_model.ConfigValidationReport
 
+pub fn verify_config_merge(String, String, String, String, path? : StringView, language? : @cst.Language?) -> ConfigMergeReport
+
 // Errors
 
 // Types and methods
+#derive(Eq, @json.ToJson)
+pub(all) struct ConfigMergeReport {
+  language : @cst.Language
+  passed : Bool
+  issues : Array[String]
+}
 
 // Type aliases
 

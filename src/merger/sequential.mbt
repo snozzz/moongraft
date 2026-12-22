@@ -58,6 +58,39 @@ pub fn merge_sequential_containers(
     )
   }
 
+  // Adjacent edits to different anonymous YAML steps have no shared
+  // matcher anchor. Use exact item boundaries when each position has a
+  // determined winner. The configuration gate still checks order and counts.
+  if options.language == @cst.Yaml &&
+    base.kind == @cst.SequenceNode &&
+    base.children.length() == left.children.length() &&
+    base.children.length() == right.children.length() {
+    let items : Array[@cst.CstNode] = []
+    for i = 0; i < base.children.length(); i = i + 1 {
+      let b = base.children[i]
+      let l = left.children[i]
+      let r = right.children[i]
+      if b.signature != None || l.signature != None || r.signature != None {
+        break
+      }
+      if b.exact_hash == l.exact_hash {
+        items.push(r)
+      } else if b.exact_hash == r.exact_hash || l.exact_hash == r.exact_hash {
+        items.push(l)
+      } else {
+        break
+      }
+    }
+    if items.length() == base.children.length() {
+      events.push({
+        kind: ParallelBlockWeave,
+        target: "sequence",
+        detail: "Combined independent edits to unkeyed YAML items by position",
+      })
+      return (@cst.CstNode::interior(id=0, @cst.SequenceNode, items), 0)
+    }
+  }
+
   // Fast structural arity match for fixed-tuple AST nodes (`ObjectEntry`: `[key, ":", val]`,
   // `KeyValue`: `[key, "=", val]`, `FnDecl`: `[header, block]`, `MappingEntry`: `[hdr, nested]`)
   if is_fixed_tuple_node(base.kind) &&

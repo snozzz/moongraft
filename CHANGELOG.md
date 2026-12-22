@@ -2,6 +2,14 @@
 
 All notable changes to `MoonGraft` (`snozzz/moongraft`) are documented in this file.
 
+## [0.4.0] - 2026-12-22 (source candidate)
+
+- Added the read-only `verify_config_merge` API and `verify-merge` command for checking a proposed merge against the three input revisions. The report identifies lost edits and invalid inputs.
+- Fixed the loss of trailing hash-prefixed script lines in YAML workflow steps. Preserve physical line endings, folding, literal whitespace and quoted `<<` keys. Merge independent edits to adjacent anonymous steps when each position has an unambiguous result.
+- Fixed TOML literal strings, nested collections, multiline continuations, raw control characters, and descendant headers under dotted keys. The Node CLI rejects undecodable input before any output write.
+- Decode escaped Unicode pairs without collapsing different scalars to replacement characters. Reject TOML-only numeric forms in JSON.
+- Added a real Git driver test, 36 YAML script checks, a pinned TOML 1.0 corpus check and runnable [configuration examples](examples/config-merge). All 120 generated MoonBit outputs are now compiler-checked.
+
 ## [0.3.1] - 2026-12-13 (release candidate)
 
 This entry records the work relative to baseline commit `4aebe72` (`0.3.0`). Publication status and registry resolution are controlled by the release process. The commands below should be run from the exact checkout being reviewed.

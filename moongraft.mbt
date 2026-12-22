@@ -165,6 +165,47 @@ pub fn validate_config(
 }
 
 ///|
+/// Result of checking a proposed configuration merge without changing it.
+#derive(Eq, ToJson)
+pub(all) struct ConfigMergeReport {
+  language : @cst.Language
+  passed : Bool
+  issues : Array[String]
+}
+
+///|
+/// Check a candidate produced by a human, Git, or another merge driver.
+/// Select the parser by file extension or explicit language. An unknown
+/// format cannot establish that edits were preserved.
+pub fn verify_config_merge(
+  base : String,
+  left : String,
+  right : String,
+  candidate : String,
+  path~ : StringView = "",
+  language~ : @cst.Language? = None,
+) -> ConfigMergeReport {
+  let lang = match language {
+    Some(l) => l
+    None => @lang.detect_language(path)
+  }
+  match lang {
+    @cst.Json | @cst.Toml | @cst.Yaml => {
+      let (passed, issues) = @config_model.verify_3way_config_conservation(
+        base, left, right, candidate, lang,
+      )
+      { language: lang, passed, issues, }
+    }
+    _ =>
+      {
+        language: lang,
+        passed: false,
+        issues: ["Expected a TOML, YAML or JSON configuration path or language"],
+      }
+  }
+}
+
+///|
 /// Compute structured path-level semantic differences (`Added`, `Removed`, `Modified`)
 /// between two `JSON`, `TOML`, or `YAML` configuration documents.
 ///

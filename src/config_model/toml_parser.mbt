@@ -70,6 +70,12 @@ fn TomlCursor::skip_hspace(self : TomlCursor) -> Unit {
 }
 
 ///|
+fn toml_invalid_control(ch : Char) -> Bool {
+  let code = ch.to_int()
+  (code < 32 && ch != '\t' && ch != '\n') || code == 127
+}
+
+///|
 fn TomlCursor::skip_ws_and_comments(self : TomlCursor) -> Result[Unit, String] {
   while !self.is_eof() {
     match self.peek() {
@@ -98,10 +104,7 @@ fn TomlCursor::skip_ws_and_comments(self : TomlCursor) -> Result[Unit, String] {
                 )
               }
             Some(c) => {
-              let code = c.to_int()
-              if (code >= 0 && code <= 8) ||
-                (code >= 10 && code <= 31) ||
-                code == 127 {
+              if toml_invalid_control(c) {
                 return Err(
                   "Control character in TOML comment (line \{self.line})",
                 )
@@ -125,26 +128,7 @@ fn TomlCursor::expect_eol_or_eof(self : TomlCursor) -> Result[Unit, String] {
     return Ok(())
   }
   match self.peek() {
-    Some('#') => {
-      self.advance()
-      while !self.is_eof() {
-        match self.peek() {
-          Some('\n') => {
-            self.advance()
-            return Ok(())
-          }
-          Some('\r') =>
-            if self.peek(delta=1) == Some('\n') {
-              self.advance(count=2)
-              return Ok(())
-            } else {
-              return Err("Bare CR in comment (line \{self.line})")
-            }
-          _ => self.advance()
-        }
-      }
-      Ok(())
-    }
+    Some('#') => self.skip_ws_and_comments()
     Some('\n') => {
       self.advance()
       Ok(())
@@ -254,7 +238,8 @@ fn parse_toml_basic_string(
       let ch = cur.peek().unwrap()
       if ch == '\\' {
         cur.advance()
-        // Line-ending backslash trims whitespace + newlines
+        // Horizontal space is permitted only when followed by a line break.
+        let escape_start = cur.pos
         cur.skip_hspace()
         if cur.peek() == Some('\n') ||
           (cur.peek() == Some('\r') && cur.peek(delta=1) == Some('\n')) {
@@ -272,6 +257,11 @@ fn parse_toml_basic_string(
           }
           continue
         }
+        if cur.pos != escape_start {
+          return Err(
+            "Whitespace in TOML escape without a line break (line \{cur.line})",
+          )
+        }
         match parse_toml_escape_char(cur) {
           Ok(ec) => buf.write_char(ec)
           Err(e) => return Err(e)
@@ -284,6 +274,11 @@ fn parse_toml_basic_string(
           return Err("Bare CR in TOML multiline string (line \{cur.line})")
         }
       } else {
+        if toml_invalid_control(ch) {
+          return Err(
+            "Unescaped control character in TOML multiline string (line \{cur.line})",
+          )
+        }
         buf.write_char(ch)
         cur.advance()
       }
@@ -307,8 +302,7 @@ fn parse_toml_basic_string(
           Err(e) => return Err(e)
         }
       } else {
-        let code = ch.to_int()
-        if (code >= 0 && code <= 8) || (code >= 10 && code <= 31) || code == 127 {
+        if toml_invalid_control(ch) {
           return Err(
             "Unescaped control character in TOML basic string (line \{cur.line})",
           )
@@ -406,6 +400,11 @@ fn parse_toml_literal_string(
           return Err("Bare CR in TOML literal string (line \{cur.line})")
         }
       } else {
+        if toml_invalid_control(ch) {
+          return Err(
+            "Unescaped control character in TOML multiline string (line \{cur.line})",
+          )
+        }
         buf.write_char(ch)
         cur.advance()
       }
@@ -421,6 +420,11 @@ fn parse_toml_literal_string(
       }
       if ch == '\n' || ch == '\r' {
         return Err("Unclosed TOML literal string (line \{cur.line})")
+      }
+      if toml_invalid_control(ch) {
+        return Err(
+          "Control character in TOML literal string (line \{cur.line})",
+        )
       }
       buf.write_char(ch)
       cur.advance()
@@ -1202,10 +1206,8 @@ fn navigate_table_header(
                     return Err(
                       "Cannot extend inline table '\{seg}' with subtable header (line \{line})",
                     )
-                  DottedInScope(_) =>
-                    return Err(
-                      "Cannot reopen dotted-key table '\{seg}' with [header] (line \{line})",
-                    )
+                  // Dotted keys define their parent, but a new descendant
+                  // may still be declared. Only the final segment is reopened.
                   _ => cur = t
                 }
               ArrayOfTables(arr) => cur = arr[arr.length() - 1]

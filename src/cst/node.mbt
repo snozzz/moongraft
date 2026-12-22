@@ -37,7 +37,11 @@ pub fn CstNode::leaf(
     Some(sig) => hash_str(base_seed, sig)
     None => base_seed
   }
-  let structural_hash = if kind == StringLiteral || kind == RawLine {
+  // An opaque YAML sequence item can contain significant indentation,
+  // trailing spaces and literal block line endings.
+  let structural_hash = if kind == StringLiteral ||
+    kind == RawLine ||
+    kind == SequenceItem {
     avalanche64(hash_str(sig_hash, text))
   } else {
     hash_normalized_code_str(sig_hash, text)

@@ -686,6 +686,12 @@ fn parse_yaml_sequence(
     idx += 1
     while idx < n {
       if lines[idx].is_blank_or_comment {
+        // Script data may look like trivia right up to the next dash.
+        // Include blank lines for |+ and keep indented '#' lines with the item.
+        if lines[idx].trimmed.is_empty() || lines[idx].indent > seq_indent {
+          idx += 1
+          continue
+        }
         let mut look = idx
         while look < n && lines[look].is_blank_or_comment {
           look += 1

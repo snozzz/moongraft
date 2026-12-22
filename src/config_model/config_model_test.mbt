@@ -62,3 +62,36 @@ test "YAML 1.2 strict validator catches duplicate quoted/unquoted keys, multi-do
   assert_true(ok_good)
   assert_eq(issues.length(), 0)
 }
+
+///|
+test "escaped supplementary characters are distinct and equal to literal characters" {
+  let rocket = "{\"symbol\":\"\\ud83d\\ude80\"}"
+  let moon = "{\"symbol\":\"\\ud83c\\udf19\"}"
+  assert_eq(
+    @config_model.parse_json_strict(rocket),
+    Ok(MapVal([("symbol", StrVal("🚀"))])),
+  )
+  assert_true(
+    @config_model.parse_json_strict("{\"🚀\":0,\"\\ud83d\\ude80\":1}")
+    is Err(_),
+  )
+  for value in ["\"\\ud800\"", "\"\\udfff\"", "\"\\ud800\\u0041\""] {
+    assert_true(@config_model.parse_json_strict(value) is Err(_))
+  }
+  let (ok, _) = @config_model.verify_3way_config_conservation(
+    rocket,
+    moon,
+    rocket,
+    rocket,
+    @cst.Json,
+  )
+  assert_false(ok)
+}
+
+///|
+test "JSON numbers do not inherit TOML-only syntax" {
+  for value in ["+1", "0x10", "0b11", "0o7", "4_000", "1.2_3", "+1.0"] {
+    assert_true(@config_model.parse_json_strict(value) is Err(_))
+  }
+  assert_true(@config_model.parse_json_strict("[-1, 0, 1.0e+4]") is Ok(_))
+}

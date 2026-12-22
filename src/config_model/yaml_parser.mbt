@@ -2,6 +2,7 @@
 priv struct YLine {
   line_no : Int32
   raw_no_nl : String
+  has_break : Bool
   indent : Int32
   has_tab_indent : Bool
   trimmed : String
@@ -27,6 +28,7 @@ fn split_strict_yaml_lines(source : String) -> Array[YLine] {
     for k = start; k < i; k = k + 1 {
       buf.write_char(chars[k])
     }
+    let has_break = i < n
     if i < n && chars[i] == '\r' {
       i += 1
     }
@@ -41,7 +43,7 @@ fn split_strict_yaml_lines(source : String) -> Array[YLine] {
         indent += 1
       } else if ch == '\t' {
         has_tab_indent = true
-        indent += 1
+        break
       } else {
         break
       }
@@ -51,6 +53,7 @@ fn split_strict_yaml_lines(source : String) -> Array[YLine] {
     out.push({
       line_no,
       raw_no_nl,
+      has_break,
       indent,
       has_tab_indent,
       trimmed,
@@ -83,11 +86,22 @@ pub fn canonicalize_yaml_key(raw_key : String) -> Result[String, String] {
     if t.length() < 2 || !t.has_suffix("'") {
       return Err("Unclosed single-quoted YAML key: \{t}")
     }
-    let inner = t[1:t.length() - 1].to_owned()
-    Ok(inner.replace_all(old="''", new="'"))
+    parse_yaml_single_quoted(t)
   } else {
     Ok(t)
   }
+}
+
+///|
+fn parse_yaml_single_quoted(raw : String) -> Result[String, String] {
+  if raw.length() < 2 || !raw.has_suffix("'") {
+    return Err("Unclosed YAML single-quoted string")
+  }
+  let inner = raw[1:raw.length() - 1].to_owned()
+  if inner.replace_all(old="''", new="").contains("'") {
+    return Err("Unexpected quote inside YAML single-quoted string")
+  }
+  Ok(inner.replace_all(old="''", new="'"))
 }
 
 ///|
@@ -280,11 +294,12 @@ fn parse_yaml_scalar_value(
       Err(e) => Err(e)
     }
   } else if s.has_prefix("'") {
-    if s.length() < 2 || !s.has_suffix("'") {
-      Err("Unclosed single-quoted YAML string (line \{line_no})")
-    } else {
-      Ok(StrVal(s[1:s.length() - 1].to_owned().replace_all(old="''", new="'")))
+    match parse_yaml_single_quoted(s) {
+      Ok(value) => Ok(StrVal(value))
+      Err(e) => Err("\{e} (line \{line_no})")
     }
+  } else if s.has_prefix("|") || s.has_prefix(">") {
+    Err("Invalid or unsupported YAML block scalar header (line \{line_no})")
   } else if s.has_prefix("[") || s.has_prefix("{") {
     parse_yaml_flow_value(s, anchors, line_no)
   } else {
@@ -337,9 +352,12 @@ fn parse_yaml_flow_value(
     }
     let parts = split_top_level_commas(inner)
     let out : Array[ConfigValue] = []
-    for p in parts {
+    for i, p in parts {
       let pt = p.trim().to_owned()
       if pt.is_empty() {
+        if i != parts.length() - 1 {
+          return Err("Empty YAML flow entry (line \{line_no})")
+        }
         continue
       }
       match parse_yaml_scalar_value(pt, anchors, line_no) {
@@ -360,9 +378,13 @@ fn parse_yaml_flow_value(
     let entries : Array[(String, ConfigValue)] = []
     let seen : @hashmap.HashMap[String, Int32] = @hashmap.HashMap([])
     let explicit_seen : @hashmap.HashMap[String, Bool] = @hashmap.HashMap([])
-    for p in parts {
+    let mut merge_seen = false
+    for i, p in parts {
       let pt = p.trim().to_owned()
       if pt.is_empty() {
+        if i != parts.length() - 1 {
+          return Err("Empty YAML flow entry (line \{line_no})")
+        }
         continue
       }
       match split_yaml_key_colon(pt) {
@@ -371,7 +393,7 @@ fn parse_yaml_flow_value(
             Ok(k) => k
             Err(e) => return Err(e)
           }
-          if ck != "<<" && explicit_seen.contains(ck) {
+          if rk != "<<" && explicit_seen.contains(ck) {
             return Err(
               "Duplicate key '\{ck}' in YAML flow mapping (line \{line_no})",
             )
@@ -380,7 +402,11 @@ fn parse_yaml_flow_value(
             Ok(v) => v
             Err(e) => return Err(e)
           }
-          if ck == "<<" {
+          if rk == "<<" {
+            if merge_seen {
+              return Err("Duplicate YAML merge key (line \{line_no})")
+            }
+            merge_seen = true
             match merge_yaml_mapping_value(val, seen, entries, line_no) {
               Ok(_) => ()
               Err(e) => return Err(e)
@@ -465,93 +491,88 @@ fn consume_block_scalar(
   chomp : Int32,
   explicit_indent : Int32,
 ) -> Result[(String, Int32), String] {
-  let n = lines.length()
-  let mut idx = start_idx
-  let raw_content : Array[YLine] = []
-  while idx < n {
-    if lines[idx].trimmed.is_empty() {
-      // Blank line inside or after block scalar
-      raw_content.push(lines[idx])
-      idx += 1
-    } else if lines[idx].indent > parent_indent {
-      raw_content.push(lines[idx])
-      idx += 1
-    } else {
-      break
-    }
-  }
-  // Determine block indentation width
-  let mut block_indent = if explicit_indent > 0 {
+  // Only spaces count towards indentation. Once the content column is
+  // known, every subsequent character (including a tab or '#') is data.
+  let mut column = if explicit_indent > 0 {
     parent_indent + explicit_indent
   } else {
     0
   }
-  if block_indent == 0 {
-    for l in raw_content {
-      if !l.trimmed.is_empty() {
-        block_indent = l.indent
+  let mut idx = start_idx
+  let mut leading_spaces = 0
+  let body : Array[String] = []
+  let mut last = -1
+  while idx < lines.length() {
+    let ln = lines[idx]
+    let spaces_only = ln.indent == ln.raw_no_nl.length()
+    if !spaces_only {
+      if ln.indent <= parent_indent {
         break
       }
+      if column == 0 {
+        column = ln.indent
+        if leading_spaces > column {
+          return Err(
+            "Over-indented leading blank line in YAML scalar (line \{ln.line_no})",
+          )
+        }
+      }
+      if ln.indent < column {
+        if ln.trimmed.has_prefix("#") {
+          break
+        }
+        return Err("Under-indented YAML block scalar (line \{ln.line_no})")
+      }
+    } else if column == 0 && ln.indent > leading_spaces {
+      leading_spaces = ln.indent
     }
-  }
-  if block_indent <= parent_indent {
-    block_indent = parent_indent + 1
-  }
-
-  // Strip trailing blank lines for chomp calculation
-  let mut last_non_blank = raw_content.length() - 1
-  while last_non_blank >= 0 && raw_content[last_non_blank].trimmed.is_empty() {
-    last_non_blank -= 1
-  }
-  if last_non_blank < 0 {
-    return Ok(
-      (if chomp == 1 && !raw_content.is_empty() { "\n" } else { "" }, idx),
-    )
-  }
-
-  // A non-empty content line may not be indented less than the detected block
-  // indentation.  Previously such a line was silently skipped while the
-  // caller still reported a valid scalar, which could discard YAML edits.
-  for line in raw_content {
-    if !line.trimmed.is_empty() && line.indent < block_indent {
-      return Err(
-        "YAML block scalar content is less indented than its content indent (line \{line.line_no})",
-      )
-    }
-  }
-
-  let body_buf = StringBuilder()
-  for k = 0; k <= last_non_blank; k = k + 1 {
-    let ln = raw_content[k]
-    if ln.raw_no_nl.length() >= block_indent {
-      body_buf.write_string(ln.raw_no_nl[block_indent:].to_owned())
+    if column > 0 && ln.raw_no_nl.length() > column {
+      last = body.length()
+      body.push(ln.raw_no_nl[column:].to_owned())
     } else {
-      // Blank line with fewer spaces than block_indent
-      ()
+      body.push("")
     }
-    if k < last_non_blank {
-      if is_folded &&
-        !ln.trimmed.is_empty() &&
-        !raw_content[k + 1].trimmed.is_empty() &&
-        ln.indent == block_indent &&
-        raw_content[k + 1].indent == block_indent {
-        body_buf.write_char(' ')
-      } else {
-        body_buf.write_char('\n')
+    idx += 1
+  }
+
+  let buf = StringBuilder()
+  // Between two normal text lines YAML folds one break to a space, or
+  // N+1 breaks to N newlines. More-indented text keeps all breaks.
+  let mut prev = -1
+  let mut prev_plain = false
+  for i = 0; i <= last; i = i + 1 {
+    if body[i].is_empty() {
+      continue
+    }
+    let plain = !body[i].has_prefix(" ") && !body[i].has_prefix("\t")
+    if prev < 0 {
+      buf.write_string("\n".repeat(i))
+    } else if is_folded && prev_plain && plain {
+      buf.write_string(
+        if i == prev + 1 {
+          " "
+        } else {
+          "\n".repeat(i - prev - 1)
+        },
+      )
+    } else {
+      buf.write_string("\n".repeat(i - prev))
+    }
+    buf.write_string(body[i])
+    prev = i
+    prev_plain = plain
+  }
+  // A final line without a physical line ending contributes no break.
+  if chomp == 1 {
+    for i = start_idx + (if last < 0 { 0 } else { last }); i < idx; i = i + 1 {
+      if lines[i].has_break {
+        buf.write_char('\n')
       }
     }
+  } else if chomp == 0 && last >= 0 && lines[start_idx + last].has_break {
+    buf.write_char('\n')
   }
-  if chomp == -1 {
-    ()
-  } else if chomp == 0 {
-    body_buf.write_char('\n')
-  } else {
-    body_buf.write_char('\n')
-    for _t = last_non_blank + 1; _t < raw_content.length(); _t = _t + 1 {
-      body_buf.write_char('\n')
-    }
-  }
-  Ok((body_buf.to_string(), idx))
+  Ok((buf.to_string(), idx))
 }
 
 ///|
@@ -656,7 +677,7 @@ fn merge_yaml_mapping_value(
 ) -> Result[Unit, String] {
   let apply_map = fn(pairs : Array[(String, ConfigValue)]) -> Unit {
     for pair in pairs {
-      if pair.0 != "<<" && !seen.contains(pair.0) {
+      if !seen.contains(pair.0) {
         seen.set(pair.0, entries.length())
         entries.push(pair)
       }
@@ -698,6 +719,7 @@ fn parse_yaml_map_node(
   let entries : Array[(String, ConfigValue)] = []
   let seen : @hashmap.HashMap[String, Int32] = @hashmap.HashMap([])
   let explicit_seen : @hashmap.HashMap[String, Bool] = @hashmap.HashMap([])
+  let mut merge_seen = false
 
   while idx < n {
     let saved = idx
@@ -740,7 +762,7 @@ fn parse_yaml_map_node(
       Ok(k) => k
       Err(e) => return Err(e)
     }
-    if canon_key != "<<" && explicit_seen.contains(canon_key) {
+    if raw_k != "<<" && explicit_seen.contains(canon_key) {
       return Err(
         "Duplicate YAML mapping key '\{canon_key}' (line \{ln.line_no})",
       )
@@ -857,7 +879,11 @@ fn parse_yaml_map_node(
       None => ()
     }
 
-    if canon_key == "<<" {
+    if raw_k == "<<" {
+      if merge_seen {
+        return Err("Duplicate YAML merge key (line \{ln.line_no})")
+      }
+      merge_seen = true
       match merge_yaml_mapping_value(val, seen, entries, ln.line_no) {
         Ok(_) => ()
         Err(e) => return Err(e)
@@ -921,24 +947,14 @@ fn parse_yaml_seq_node(
     // Collect all child lines belonging to this sequence item (`indent > seq_indent`)
     let item_end_start = idx + 1
     let mut item_end = item_end_start
-    while item_end < n {
-      if lines[item_end].is_blank_or_comment {
-        let mut look = item_end
-        while look < n && lines[look].is_blank_or_comment {
-          look += 1
-        }
-        if look < n && lines[look].indent > seq_indent {
-          item_end = look + 1
-          continue
-        } else {
-          break
-        }
-      }
-      if lines[item_end].indent > seq_indent {
-        item_end += 1
-      } else {
-        break
-      }
+    // A trailing blank or indented '#' line can be literal script
+    // content. Let the nested parser decide which lines are trivia.
+    while item_end < n &&
+          (
+            lines[item_end].is_blank_or_comment ||
+            lines[item_end].indent > seq_indent
+          ) {
+      item_end += 1
     }
 
     let clean_after = strip_yaml_inline_comment(after_dash).trim().to_owned()
@@ -981,6 +997,7 @@ fn parse_yaml_seq_node(
       let synth_first : YLine = {
         line_no: ln.line_no,
         raw_no_nl: pad + trimmed_rest,
+        has_break: ln.has_break,
         indent: virt_indent,
         has_tab_indent: false,
         trimmed: trimmed_rest,
@@ -1003,21 +1020,19 @@ fn parse_yaml_seq_node(
         }
         Err(e) => return Err(e)
       }
-    } else if item_end > item_end_start {
-      // Check if block scalar `- |`
+    } else {
       match parse_yaml_block_scalar_header(clean_after) {
-        Some((is_f, chomp, exp_i)) => {
-          let sub_slice : Array[YLine] = []
-          for k = item_end_start; k < item_end; k = k + 1 {
-            sub_slice.push(lines[k])
-          }
-          let (s, _) = match
-            consume_block_scalar(sub_slice, 0, seq_indent, is_f, chomp, exp_i) {
-            Ok(pair) => pair
+        Some((is_f, chomp, exp_i)) =>
+          match
+            consume_block_scalar(
+              lines, item_end_start, seq_indent, is_f, chomp, exp_i,
+            ) {
+            Ok((value, after)) => {
+              items.push(StrVal(value))
+              item_end = after
+            }
             Err(e) => return Err(e)
           }
-          items.push(StrVal(s))
-        }
         None => {
           let sbuf = StringBuilder()
           sbuf.write_string(clean_after)
@@ -1033,11 +1048,6 @@ fn parse_yaml_seq_node(
           }
         }
       }
-    } else {
-      match parse_yaml_scalar_value(clean_after, anchors, ln.line_no) {
-        Ok(v) => items.push(v)
-        Err(e) => return Err(e)
-      }
     }
 
     idx = item_end
@@ -1049,7 +1059,11 @@ fn parse_yaml_seq_node(
 ///|
 /// Split YAML lines into top-level documents separated by column-0 `---` / `...`
 /// (ignoring `---` that appear indented inside block scalars!).
-fn yaml_inline_document_line(raw : String, line_no : Int32) -> YLine {
+fn yaml_inline_document_line(
+  raw : String,
+  line_no : Int32,
+  has_break : Bool,
+) -> YLine {
   let mut indent = 0
   let mut has_tab_indent = false
   for ch in raw {
@@ -1066,6 +1080,7 @@ fn yaml_inline_document_line(raw : String, line_no : Int32) -> YLine {
   {
     line_no,
     raw_no_nl: raw,
+    has_break,
     indent,
     has_tab_indent,
     trimmed,
@@ -1074,10 +1089,13 @@ fn yaml_inline_document_line(raw : String, line_no : Int32) -> YLine {
 }
 
 ///|
-fn split_yaml_documents(lines : Array[YLine]) -> Array[Array[YLine]] {
+fn split_yaml_documents(
+  lines : Array[YLine],
+) -> Result[Array[Array[YLine]], String] {
   let docs : Array[Array[YLine]] = []
   let mut cur : Array[YLine] = []
   let mut explicit_doc_started = false
+  let mut ended = false
   let n = lines.length()
   let mut i = 0
   while i < n {
@@ -1094,6 +1112,7 @@ fn split_yaml_documents(lines : Array[YLine]) -> Array[Array[YLine]] {
         cur = []
       }
       explicit_doc_started = true
+      ended = false
       // YAML permits a document body on the same line as `---`, for example
       // `--- {kind: Service}`. Keep that body instead of silently discarding
       // it as a marker suffix.
@@ -1104,7 +1123,9 @@ fn split_yaml_documents(lines : Array[YLine]) -> Array[Array[YLine]] {
       }
       let rest_trimmed = marker_rest.trim().to_owned()
       if !rest_trimmed.is_empty() && !rest_trimmed.has_prefix("#") {
-        cur.push(yaml_inline_document_line(marker_rest, ln.line_no))
+        cur.push(
+          yaml_inline_document_line(marker_rest, ln.line_no, ln.has_break),
+        )
       }
       i += 1
       continue
@@ -1115,11 +1136,22 @@ fn split_yaml_documents(lines : Array[YLine]) -> Array[Array[YLine]] {
         ln.trimmed.has_prefix("... ") ||
         ln.trimmed.has_prefix("...\t")
       ) {
-      docs.push(cur)
+      if strip_yaml_inline_comment(ln.trimmed) != "..." {
+        return Err(
+          "Unexpected data after YAML document end (line \{ln.line_no})",
+        )
+      }
+      if !ended {
+        docs.push(cur)
+      }
       cur = []
       explicit_doc_started = false
+      ended = true
       i += 1
       continue
+    }
+    if ended && !ln.is_blank_or_comment {
+      return Err("Expected '---' after YAML document end (line \{ln.line_no})")
     }
     cur.push(ln)
     i += 1
@@ -1129,14 +1161,23 @@ fn split_yaml_documents(lines : Array[YLine]) -> Array[Array[YLine]] {
     docs.is_empty() {
     docs.push(cur)
   }
-  docs
+  Ok(docs)
 }
 
 ///|
 /// Parse and strictly validate a single- or multi-document YAML 1.2 configuration file.
 pub fn parse_yaml_strict(source : String) -> Result[ConfigValue, String] {
+  for ch in source {
+    if (ch.to_int() < 32 && ch != '\n' && ch != '\r' && ch != '\t') ||
+      (ch.to_int() >= 127 && ch.to_int() <= 159 && ch.to_int() != 133) {
+      return Err("Invalid raw control character in YAML")
+    }
+  }
   let all_lines = split_strict_yaml_lines(source)
-  let doc_slices = split_yaml_documents(all_lines)
+  let doc_slices = match split_yaml_documents(all_lines) {
+    Ok(docs) => docs
+    Err(e) => return Err(e)
+  }
   let parsed_docs : Array[ConfigValue] = []
 
   for dlines in doc_slices {
