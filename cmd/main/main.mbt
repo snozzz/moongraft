@@ -195,6 +195,37 @@ fn build_cli() -> @argparse.Command {
     positionals=[@argparse.PositionArg("file", about="Configuration file path")],
   )
 
+  let verify_cmd = @argparse.Command(
+    "verify-merge",
+    about="Check a proposed configuration merge for invalid syntax and lost edits without writing files",
+    options=[
+      @argparse.OptionArg(
+        "path",
+        short='p',
+        long="path",
+        about="Logical path (defaults to candidate)",
+      ),
+      @argparse.OptionArg(
+        "lang",
+        long="lang",
+        about="Config language override (json, toml, yaml)",
+      ),
+    ],
+    flags=[
+      @argparse.FlagArg(
+        "json",
+        long="json",
+        about="Emit a JSON verification report",
+      ),
+    ],
+    positionals=[
+      @argparse.PositionArg("base", about="Common ancestor"),
+      @argparse.PositionArg("left", about="Left revision"),
+      @argparse.PositionArg("right", about="Right revision"),
+      @argparse.PositionArg("candidate", about="Proposed merged file"),
+    ],
+  )
+
   let cfg_diff_cmd = @argparse.Command(
     "config-diff",
     about="Compute semantic path-level diff between two JSON/TOML/YAML configs",
@@ -260,13 +291,13 @@ fn build_cli() -> @argparse.Command {
 
   @argparse.Command(
     "moongraft",
-    version="0.3.1",
+    version="0.4.0",
     about="MoonGraft: Syntax-aware 3-way CST merge engine, strict config guard & Git merge driver",
     subcommand_required=true,
     arg_required_else_help=true,
     subcommands=[
-      merge_cmd, solve_cmd, diff_cmd, cherry_pick_cmd, validate_cmd, cfg_diff_cmd,
-      inspect_cmd, rename_cmd, bench_cmd, setup_cmd,
+      merge_cmd, solve_cmd, diff_cmd, cherry_pick_cmd, validate_cmd, verify_cmd,
+      cfg_diff_cmd, inspect_cmd, rename_cmd, bench_cmd, setup_cmd,
     ],
   )
 }
@@ -349,6 +380,7 @@ fn main {
         Some(("solve", sub)) => run_solve_subcommand(sub)
         Some(("diff", sub)) => run_diff_subcommand(sub)
         Some(("cherry-pick", sub)) => run_cherry_pick_subcommand(sub)
+        Some(("verify-merge", sub)) => run_verify_merge_subcommand(sub)
         Some(("validate-config", sub)) => run_validate_config_subcommand(sub)
         Some(("config-diff", sub)) => run_config_diff_subcommand(sub)
         Some(("inspect", sub)) => run_inspect_subcommand(sub)
@@ -665,6 +697,49 @@ fn run_validate_config_subcommand(sub : @argparse.Matches) -> Unit {
     io_eprintln("INVALID (\{rep.language.slug()}): " + rep.errors.join("; "))
   }
   if !rep.valid {
+    @env.exit(1)
+  }
+}
+
+///|
+fn run_verify_merge_subcommand(sub : @argparse.Matches) -> Unit {
+  let language = parse_lang_opt(sub)
+  if first_val(sub, "lang") != None && language == None {
+    io_eprintln("moongraft verify-merge: unknown --lang")
+    @env.exit(2)
+  }
+  fn read_input(key : String) -> String {
+    match io_read_file(first_val(sub, key).unwrap_or("")) {
+      Ok(s) => s
+      Err(e) => {
+        io_eprintln("moongraft verify-merge: " + key + ": " + e)
+        @env.exit(2)
+      }
+    }
+  }
+  let path = first_val(sub, "path").unwrap_or(
+    first_val(sub, "candidate").unwrap_or(""),
+  )
+  let report = @moongraft.verify_config_merge(
+    read_input("base"),
+    read_input("left"),
+    read_input("right"),
+    read_input("candidate"),
+    path~,
+    language~,
+  )
+  if flag_on(sub, "json") {
+    io_print_raw(ToJson::to_json(report).stringify(indent=2) + "\n")
+  } else if report.passed {
+    io_print_raw(
+      "OK: \{path} preserves both branches' configuration changes.\n",
+    )
+  } else {
+    for issue in report.issues {
+      io_eprintln("REJECTED: " + issue)
+    }
+  }
+  if !report.passed {
     @env.exit(1)
   }
 }

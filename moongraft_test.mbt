@@ -210,3 +210,71 @@ test "nested YAML script data survives edits to the following step in either bra
   assert_true(conflict.merged_text.contains("# b"))
   assert_true(conflict.merged_text.contains("# c"))
 }
+
+///|
+test "verify_config_merge pinpoints silent changes including keys containing dots" {
+  let b = "app:\n  api.v1: prod\n  port: 80\n"
+  let l = b.replace_all(old="prod", new="test")
+  let r = b.replace_all(old="80", new="443")
+  let m = l.replace_all(old="80", new="443")
+  let ok = @moongraft.verify_config_merge(b, l, r, m, path="app.yml")
+  assert_true(ok.passed)
+  assert_eq(ok.issues, [])
+  for (other, candidate) in [(r, r), (b, b)] {
+    let lost = @moongraft.verify_config_merge(
+      b,
+      l,
+      other,
+      candidate,
+      path="app.yml",
+    )
+    assert_false(lost.passed)
+    assert_eq(lost.issues, [
+      "Left branch modification lost or altered at $.app.\"api.v1\"",
+    ])
+  }
+}
+
+///|
+test "verify_config_merge fails closed on malformed input, unsupported formats and incompatible edits" {
+  let b = "k = 1\n"
+  let bad = "k = 2\nk = 3\n"
+  for
+    (base, left, right, candidate, who) in [
+      (bad, b, b, b, "Base"),
+      (b, bad, b, b, "Left"),
+      (b, b, bad, b, "Right"),
+      (b, b, b, bad, "Merged"),
+    ] {
+    let report = @moongraft.verify_config_merge(
+      base,
+      left,
+      right,
+      candidate,
+      path="app.toml",
+    )
+    assert_false(report.passed)
+    assert_true(report.issues[0].has_prefix(who))
+  }
+  assert_false(
+    @moongraft.verify_config_merge(b, b, b, b, path="notes.txt").passed,
+  )
+  assert_false(
+    @moongraft.verify_config_merge(
+      "{}",
+      "{\"k\":1}",
+      "{\"k\":2}",
+      "{\"k\":1}",
+      path="a.json",
+    ).passed,
+  )
+  assert_true(
+    @moongraft.verify_config_merge(
+      "{}",
+      "{\"k\":1}",
+      "{\"j\":2}",
+      "{\"j\":2,\"k\":1}",
+      path="a.json",
+    ).passed,
+  )
+}

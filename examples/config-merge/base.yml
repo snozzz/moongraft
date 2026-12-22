@@ -1,0 +1,7 @@
+jobs:
+  build:
+    steps:
+      - run: |
+          moon test
+          # unit tests
+      - run: moon build

@@ -1,0 +1,6 @@
+[service.http.headers]
+enabled = true
+
+[service]
+[service.http]
+timeout = 15

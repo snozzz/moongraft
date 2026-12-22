@@ -1,0 +1,5 @@
+[service.http.headers]
+enabled = true
+
+[service]
+http.port = 8080
