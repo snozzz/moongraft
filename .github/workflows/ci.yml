@@ -7,6 +7,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   check-and-test:
     strategy:
@@ -16,7 +19,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install latest MoonBit toolchain (Unix)
         if: runner.os != 'Windows'
@@ -51,7 +54,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install latest MoonBit toolchain
         run: |
@@ -59,7 +62,7 @@ jobs:
           echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -67,13 +70,22 @@ jobs:
         run: |
           python3 -c "import yaml" 2>/dev/null || (sudo apt-get update && sudo apt-get install -y python3-yaml)
 
+      - name: Run tests on the other three backends
+        run: |
+          moon test --target wasm --deny-warn
+          moon test --target js --deny-warn
+          moon test --target native --deny-warn
+
       - name: Run minimal demo script & 1,000-trial differential soundness harness
         run: |
           ./demo.sh
           python3 scripts/verify_harness.py
 
+      - name: Test an independent consumer of the local zip
+        run: python3 scripts/check_package.py
+
       - name: Fetch TOML conformance fixtures
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: toml-lang/toml-test
           ref: 96fd088448ec0f4d9f061c730ed7854399c46faf
