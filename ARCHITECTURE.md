@@ -35,7 +35,9 @@ The config path is intentionally stricter than the generic source path:
 
 The TOML model tracks table ownership, implicit super-tables, dotted-key tables, explicit headers, array-of-tables, and sealed inline tables. It also validates the ranges used by the TOML date/time forms and the signed Int64 representation exposed by the public `ConfigValue` type.
 
-The YAML model keeps document boundaries, scalar indentation and the physical line break at EOF. A line such as `# build` at the content column of a literal script counts as data. In a sequence the item parser keeps those lines until scalar parsing determines their meaning. An equal-length sequence of anonymous items can merge positionally when every slot has a unique winner. The resulting sequence must still pass the order and count checks. Sequence comparison keeps identity, order, and insertion positions. A keyed sequence is not treated as an unordered map when order is part of the source change. When order and edits cannot be reconciled safely, the result can remain a conflict.
+The YAML model keeps document boundaries, scalar indentation and the physical line break at EOF. A line such as `# build` at the content column of a literal script counts as data. In a sequence the item parser keeps those lines until scalar parsing determines their meaning. Plain scalars fold a single line break to a space and preserve intervening empty lines as newlines. The flow parser checks nested collection delimiters. Raw script fragments and apostrophes remain data.
+
+Named sequences use stable `name` or `id` fields and ordering constraints. For anonymous arrays the verifier aligns each branch with the base, records substitutions and deletions by position, and stores insertions in the gaps between positions. It walks the proposed result in order. Deleting a step and editing that step disagree at the same position, even if the old value disappeared from both branches. Concurrent changes with no reliable alignment, including a move combined with an edit, require manual review.
 
 These checks protect the syntax and semantic cases implemented in this repository. They do not validate a deployment schema, a program's application-level constraints, or compilation of every supported source language.
 
@@ -47,6 +49,10 @@ The public `merge` entry point, `cherry_pick`, `solve_conflicts`, workspace reco
 
 `verify_config_merge` and the read-only `verify-merge` CLI take four documents. They run the same semantic parser and conservation check used to judge a candidate, without constructing a new merge. A one-sided change that disappears from a nested mapping is reported at the affected key path. Unkeyed sequence mismatches are reported at the sequence path. Unsupported languages are rejected. This operation cannot certify that a manually supplied resolution to conflicting scalar edits matches the author's intent.
 
+Configuration conflicts at a token inside a line are rendered from the original lines. If those lines have no textual conflict, the full revisions are preserved in an explicit conflict. Forced conflicts keep markers even for identical invalid inputs in `zdiff3` mode. `solve` preserves ambiguous hunks and validates marker-free configurations. A successful CLI report requires valid syntax and no remaining conflicts. On Node, status 1 is scheduled after pending output drains so pipes receive complete reports.
+
+When a file is deleted by one agent and edited by others, the workspace report contains one conflict hunk per distinct edit. Unchanged configuration files are validated. New identical JSON files are checked directly, and independent JSON object creations are compared against an empty object.
+
 ## Verification workflow
 
 The local checks are:
@@ -57,6 +63,7 @@ moon test --deny-warn
 moon build --target js --release
 cp _build/js/release/build/cmd/main/main.js web/moongraft.bundle.js
 python3 scripts/verify_harness.py
+python3 scripts/check_package.py
 ```
 
 The MoonBit tests exercise language frontends, merge behavior, regression cases, and API laws. The Python harness independently parses clean JSON/TOML/YAML output with `json`, `tomllib`, and a duplicate-key-rejecting PyYAML loader. It also checks conflict markers, CLI subcommands, and Git's line-based baseline. The harness needs the JavaScript bundle and the installed toolchains. A skipped command is not a passing result.
