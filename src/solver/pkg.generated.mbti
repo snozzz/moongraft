@@ -20,10 +20,12 @@ pub(all) struct SolveResult {
   resolved_text : String
   initial_conflicts : Int32
   remaining_conflicts : Int32
+  syntax_valid : Bool
   had_diff3_base : Bool
   language : @cst.Language
   events : Array[@merger.ResolutionEvent]
 }
+pub fn SolveResult::is_clean(Self) -> Bool
 
 // Type aliases
 

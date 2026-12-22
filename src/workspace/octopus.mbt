@@ -51,18 +51,7 @@ pub fn merge_n_way_file(
   let lang = @lang.detect_language(path, content=base_text)
   let opts = @merger.MergeOptions::for_language(lang, style~)
   if agent_versions.is_empty() {
-    return (
-      {
-        merged_text: base_text,
-        conflict_count: 0,
-        line_diff3_conflicts: 0,
-        language: lang,
-        syntax_valid: true,
-        safety_fallback_used: false,
-        events: [],
-      },
-      [],
-    )
+    return (@merger.merge_3way(base_text, base_text, base_text, opts), [])
   }
   if agent_versions.length() == 1 {
     let single = @merger.merge_3way(
@@ -262,7 +251,7 @@ pub fn reconcile_agent_workspaces(
             propagate_renames~,
           )
           merged_files[path] = mres.merged_text
-          if mres.conflict_count == 0 {
+          if mres.is_clean() {
             clean_files += 1
             if mres.line_diff3_conflicts > 0 {
               diff3_saved += mres.line_diff3_conflicts
@@ -296,7 +285,7 @@ pub fn reconcile_agent_workspaces(
             propagate_renames~,
           )
           merged_files[path] = mres.merged_text
-          if mres.conflict_count == 0 {
+          if mres.is_clean() {
             clean_files += 1
             if mres.line_diff3_conflicts > 0 {
               diff3_saved += mres.line_diff3_conflicts
@@ -347,7 +336,7 @@ pub fn reconcile_agent_workspaces(
           propagate_renames~,
         )
         merged_files[path] = mres.merged_text
-        if mres.conflict_count == 0 {
+        if mres.is_clean() {
           clean_files += 1
           if mres.line_diff3_conflicts > 0 {
             diff3_saved += mres.line_diff3_conflicts

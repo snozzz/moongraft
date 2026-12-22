@@ -126,7 +126,7 @@ pub fn apply_structural_patch(
     language: res.language,
     syntax_valid: res.syntax_valid,
     safety_fallback_used: res.safety_fallback_used,
-    applied_hunks: if res.conflict_count == 0 {
+    applied_hunks: if res.is_clean() {
       applied
     } else {
       0

@@ -475,7 +475,7 @@ fn run_merge_subcommand(sub : @argparse.Matches) -> Unit {
   }
 
   // Standard Git merge driver exit protocol: 0 = clean merge, 1 = conflicts remain
-  if result.conflict_count > 0 {
+  if !result.is_clean() {
     @env.exit(1)
   }
 }
@@ -522,7 +522,7 @@ fn run_solve_subcommand(sub : @argparse.Matches) -> Unit {
     io_print_raw(j.stringify(indent=2) + "\n")
   }
 
-  if solved.remaining_conflicts > 0 {
+  if !solved.is_clean() {
     @env.exit(1)
   }
 }
@@ -851,7 +851,7 @@ fn run_cherry_pick_subcommand(sub : @argparse.Matches) -> Unit {
     let j : Json = ToJson::to_json(res)
     io_print_raw(j.stringify(indent=2) + "\n")
   }
-  if res.conflict_count > 0 {
+  if !res.is_clean() {
     @env.exit(1)
   }
 }
