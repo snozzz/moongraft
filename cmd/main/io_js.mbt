@@ -125,3 +125,11 @@ fn maybe_init_browser_mode() -> Bool {
     false
   }
 }
+
+///|
+/// Let Node drain stdout and stderr before it exits. A forced process.exit
+/// can truncate piped conflict files and structured reports at the pipe limit.
+extern "js" fn io_set_failure() -> Unit =
+  #| function() {
+  #|   process.exitCode = 1;
+  #| }

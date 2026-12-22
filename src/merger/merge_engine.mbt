@@ -216,6 +216,38 @@ pub fn merge_3way(
   let (merged_cst, cst_conflicts) = merge_cst_node(
     base_cst, left_cst, right_cst, options, events,
   )
+  // A CST leaf can begin halfway through a line, e.g. after "port = ".
+  // Git and solve both require markers at column zero. Re-render these
+  // conflicts from complete lines, never suppressing a structural conflict.
+  if cst_conflicts > 0 &&
+    (
+      options.language == @cst.Toml ||
+      options.language == @cst.Yaml ||
+      options.language == @cst.Json
+    ) {
+    events.push({
+      kind: SafetyFallbackToDiff3,
+      target: "config-conflict",
+      detail: "Preserved conflicting configuration edits on complete lines",
+    })
+    let (text, count) = if line_conflicts > 0 {
+      (baseline_d3.text, line_conflicts)
+    } else {
+      let (node, count) = make_conflict_node(
+        base_text, left_text, right_text, options,
+      )
+      (node.unparse(), count)
+    }
+    return {
+      merged_text: text,
+      conflict_count: count,
+      line_diff3_conflicts: line_conflicts,
+      language: options.language,
+      syntax_valid: false,
+      safety_fallback_used: true,
+      events,
+    }
+  }
   let merged_text = merged_cst.unparse()
 
   if cst_conflicts == 0 &&

@@ -2,38 +2,40 @@ name: Publish to mooncakes.io
 
 on:
   workflow_dispatch:
-    inputs:
-      oauth_code:
-        description: "One-time GitHub OAuth code from mooncakes.io"
-        required: false
-        type: string
+
+permissions:
+  contents: read
 
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install latest MoonBit toolchain
         run: |
           curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
           echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
 
+      - name: Verify the source and packaged consumer before publishing
+        run: |
+          moon check --target all --deny-warn
+          moon test --deny-warn
+          moon fmt --check
+          python3 scripts/check_package.py
+
       - name: Authenticate with mooncakes.io and publish module
         env:
-          INPUT_OAUTH_CODE: ${{ inputs.oauth_code }}
           SECRET_OAUTH_CODE: ${{ secrets.MOONCAKES_OAUTH_CODE }}
           MOONCAKES_CREDENTIALS: ${{ secrets.MOONCAKES_CREDENTIALS }}
         run: |
-          if [ -n "$INPUT_OAUTH_CODE" ]; then
-            echo "::add-mask::$INPUT_OAUTH_CODE"
-          fi
           python3 -u - <<'PY'
           import os, pty, select, sys, time
 
           creds_json = os.environ.get("MOONCAKES_CREDENTIALS", "").strip()
-          code = (os.environ.get("INPUT_OAUTH_CODE") or os.environ.get("SECRET_OAUTH_CODE") or "").strip()
+          code = os.environ.get("SECRET_OAUTH_CODE", "").strip()
 
           def run_pty_cmd(argv, step_label, feed_rules, timeout_sec=90):
               pid, fd = pty.fork()
@@ -52,30 +54,26 @@ jobs:
                       if not chunk:
                           break
                       buf += chunk
-                      txt = chunk.decode("utf-8", errors="replace")
-                      if code:
-                          txt = txt.replace(code, "***")
-                      print(txt, end="", flush=True)
                       for idx, (needle, reply) in enumerate(feed_rules):
                           if idx not in fired and needle in buf:
                               time.sleep(0.25)
                               os.write(fd, reply)
                               fired.add(idx)
-              _, st = os.waitpid(pid, 0)
-              rc = os.WEXITSTATUS(st)
-              clean_out = buf.decode("utf-8", errors="replace")
-              if code:
-                  clean_out = clean_out.replace(code, "***")
-              clean_one_line = " | ".join(
-                  ln.strip() for ln in clean_out.splitlines() if ln.strip()
-              )[-450:]
-              if rc != 0:
-                  print(f"\n::error title={step_label}::{clean_one_line}", flush=True)
               else:
-                  print(f"\n::notice title={step_label}::Succeeded ({clean_one_line})", flush=True)
+                  import signal
+                  os.kill(pid, signal.SIGKILL)
+              os.close(fd)
+              _, st = os.waitpid(pid, 0)
+              rc = os.waitstatus_to_exitcode(st)
+              # Login prompts and child output may include private data.
+              if rc != 0:
+                  print(f"::error title={step_label}::Exited with status {rc}")
+              else:
+                  print(f"::notice title={step_label}::Succeeded")
               return rc
 
           if creds_json:
+              os.umask(0o077)
               os.makedirs(os.path.expanduser("~/.moon"), exist_ok=True)
               with open(os.path.expanduser("~/.moon/credentials.json"), "w", encoding="utf-8") as f:
                   f.write(creds_json)
@@ -92,11 +90,11 @@ jobs:
               if rc != 0:
                   sys.exit(rc)
           else:
-              print("::error title=auth::No OAuth code or credentials provided", flush=True)
+              print("::error title=auth::Set the MOONCAKES_CREDENTIALS or MOONCAKES_OAUTH_CODE repository secret", flush=True)
               sys.exit(1)
 
           rc2 = run_pty_cmd(
-              ["moon", "publish", "--verbose"],
+              ["moon", "publish"],
               "moon-publish",
               [(b"(Y/N)", b"Y\r")],
               timeout_sec=120,

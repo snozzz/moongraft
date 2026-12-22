@@ -74,5 +74,5 @@ pub(all) struct MergeResult {
 ///|
 /// True if the merge completed with zero conflicts.
 pub fn MergeResult::is_clean(self : MergeResult) -> Bool {
-  self.conflict_count == 0
+  self.conflict_count == 0 && self.syntax_valid
 }

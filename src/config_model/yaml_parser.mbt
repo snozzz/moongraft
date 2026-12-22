@@ -88,7 +88,12 @@ pub fn canonicalize_yaml_key(raw_key : String) -> Result[String, String] {
     }
     parse_yaml_single_quoted(t)
   } else {
-    Ok(t)
+    // MapVal represents string keys only. A YAML boolean or numeric key
+    // cannot safely be compared with its quoted spelling.
+    match parse_yaml_plain_value(t) {
+      Ok(StrVal(key)) => Ok(key)
+      _ => Err("Unsupported YAML key '\{t}'. Quote string keys explicitly")
+    }
   }
 }
 
@@ -102,6 +107,32 @@ fn parse_yaml_single_quoted(raw : String) -> Result[String, String] {
     return Err("Unexpected quote inside YAML single-quoted string")
   }
   Ok(inner.replace_all(old="''", new="'"))
+}
+
+///|
+/// A quote embedded in a plain word (e.g. don't) is data. A quoted
+/// token can begin at the start of a field or inside a flow collection.
+fn begins_yaml_quote(chars : Array[Char], i : Int32) -> Bool {
+  let mut k = i - 1
+  while k >= 0 && (chars[k] == ' ' || chars[k] == '\t') {
+    k -= 1
+  }
+  if k + 1 < i {
+    // A quoted scalar may follow an anchor or a sequence indicator.
+    let mut start = k
+    while start > 0 && chars[start - 1] != ' ' && chars[start - 1] != '\t' {
+      start -= 1
+    }
+    if start >= 0 &&
+      (chars[start] == '&' || (start == k && chars[start] == '-')) {
+      return true
+    }
+  }
+  k < 0 ||
+  chars[k] == ':' ||
+  chars[k] == '[' ||
+  chars[k] == '{' ||
+  chars[k] == ','
 }
 
 ///|
@@ -130,7 +161,7 @@ fn strip_yaml_inline_comment(s : String) -> String {
           quote = None
         }
       None =>
-        if ch == '"' || ch == '\'' {
+        if (ch == '"' || ch == '\'') && begins_yaml_quote(chars, i) {
           quote = Some(ch)
         } else if ch == '#' &&
           (i == 0 || chars[i - 1] == ' ' || chars[i - 1] == '\t') {
@@ -171,7 +202,7 @@ pub fn split_yaml_key_colon(trimmed : String) -> (String, String)? {
           quote = None
         }
       None =>
-        if ch == '"' || ch == '\'' {
+        if (ch == '"' || ch == '\'') && begins_yaml_quote(chars, i) {
           quote = Some(ch)
         } else if ch == '[' || ch == '{' {
           flow_depth += 1
@@ -238,10 +269,81 @@ pub fn parse_yaml_block_scalar_header(rhs : String) -> (Bool, Int32, Int32)? {
 }
 
 ///|
+/// Resolve plain scalars separately from quoted strings and block content.
+/// Colons followed by separation or end-of-line are mapping indicators.
+fn parse_yaml_plain_value(s : String) -> Result[ConfigValue, String] {
+  if s.contains(": ") ||
+    s.contains(":\t") ||
+    s.contains(":\n") ||
+    s.has_suffix(":") ||
+    s == "-" ||
+    s == "?" ||
+    s.has_prefix("- ") ||
+    s.has_prefix("-\t") ||
+    s.has_prefix("? ") ||
+    s.has_prefix("?\t") ||
+    s.has_prefix("@") ||
+    s.has_prefix("`") ||
+    s.has_prefix("%") ||
+    s.has_prefix("!") ||
+    s.has_prefix(",") ||
+    s.has_prefix("]") ||
+    s.has_prefix("}") ||
+    s.has_prefix("[") ||
+    s.has_prefix("{") ||
+    s.has_prefix("*") ||
+    s.has_prefix("&") ||
+    s.has_prefix("|") ||
+    s.has_prefix(">") {
+    return Err("Invalid or unsupported plain YAML scalar")
+  }
+  match s {
+    "" | "null" | "Null" | "NULL" | "~" => Ok(NullVal)
+    "true" | "True" | "TRUE" => Ok(BoolVal(true))
+    "false" | "False" | "FALSE" => Ok(BoolVal(false))
+    ".inf" | "+.inf" | ".Inf" | "+.Inf" | ".INF" | "+.INF" =>
+      Ok(FloatVal("inf"))
+    "-.inf" | "-.Inf" | "-.INF" => Ok(FloatVal("-inf"))
+    ".nan" | ".NaN" | ".NAN" => Ok(FloatVal("nan"))
+    _ =>
+      // Keep lexical distinctions when numeric conversion is ambiguous.
+      if s =~ re"^([\-+]?[0-9]+|0x[0-9a-fA-F]+|0o[0-7]+)$" {
+        let mut normalized = s
+        if s =~ re"^[\-+]?0[0-9]+$" {
+          let mut start = if s.has_prefix("-") || s.has_prefix("+") {
+            1
+          } else {
+            0
+          }
+          while start + 1 < s.length() && s[start] == '0' {
+            start += 1
+          }
+          normalized = (if s.has_prefix("-") { "-" } else { "" }) +
+            s[start:].to_owned()
+        }
+        match parse_toml_int64(normalized) {
+          Some(n) => Ok(IntVal(n))
+          None => Err("YAML integer outside supported Int64 range")
+        }
+      } else if s =~ re"^[\-+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][\-+]?[0-9]+)?$" {
+        Ok(FloatVal(s))
+      } else {
+        Ok(StrVal(s))
+      }
+  }
+}
+
+///|
+fn valid_yaml_anchor(name : String) -> Bool {
+  name =~ re"^[A-Za-z0-9_\-]+$"
+}
+
+///|
 fn parse_yaml_scalar_value(
   raw : String,
   anchors : @hashmap.HashMap[String, ConfigValue],
   line_no : Int32,
+  in_flow~ : Bool = false,
 ) -> Result[ConfigValue, String] {
   let mut s = strip_yaml_inline_comment(raw).trim().to_owned()
   let mut anchor_name : String? = None
@@ -258,31 +360,21 @@ fn parse_yaml_scalar_value(
       }
     }
   }
+  if anchor_name is Some(name) && !valid_yaml_anchor(name) {
+    return Err("Invalid or unsupported anchor (line \{line_no})")
+  }
   if s.has_prefix("*") {
     let alias_name = s[1:].trim().to_owned()
+    if !valid_yaml_anchor(alias_name) || anchor_name != None {
+      return Err("Invalid or unsupported alias (line \{line_no})")
+    }
     return match anchors.get(alias_name) {
       Some(v) => Ok(v)
       None => Err("Undefined YAML alias '*\{alias_name}' (line \{line_no})")
     }
   }
 
-  let res : Result[ConfigValue, String] = if s.is_empty() ||
-    s == "null" ||
-    s == "Null" ||
-    s == "NULL" ||
-    s == "~" {
-    Ok(NullVal)
-  } else if s == "true" || s == "True" || s == "TRUE" {
-    Ok(BoolVal(true))
-  } else if s == "false" || s == "False" || s == "FALSE" {
-    Ok(BoolVal(false))
-  } else if s == ".inf" || s == "+.inf" || s == ".Inf" || s == ".INF" {
-    Ok(FloatVal("inf"))
-  } else if s == "-.inf" || s == "-.Inf" || s == "-.INF" {
-    Ok(FloatVal("-inf"))
-  } else if s == ".nan" || s == ".NaN" || s == ".NAN" {
-    Ok(FloatVal("nan"))
-  } else if s.has_prefix("\"") {
+  let res : Result[ConfigValue, String] = if s.has_prefix("\"") {
     let jcur = JsonCur::new(s)
     match parse_json_string(jcur) {
       Ok(unq) =>
@@ -302,15 +394,13 @@ fn parse_yaml_scalar_value(
     Err("Invalid or unsupported YAML block scalar header (line \{line_no})")
   } else if s.has_prefix("[") || s.has_prefix("{") {
     parse_yaml_flow_value(s, anchors, line_no)
+  } else if in_flow &&
+    (s.contains("[") || s.contains("]") || s.contains("{") || s.contains("}")) {
+    Err("Unexpected flow delimiter in plain scalar (line \{line_no})")
   } else {
-    match parse_toml_int64(s) {
-      Some(n) => Ok(IntVal(n))
-      None =>
-        if is_valid_toml_float(s) {
-          Ok(FloatVal(s.replace_all(old="_", new="")))
-        } else {
-          Ok(StrVal(s))
-        }
+    match parse_yaml_plain_value(s) {
+      Ok(v) => Ok(v)
+      Err(e) => Err("\{e} (line \{line_no})")
     }
   }
 
@@ -350,7 +440,10 @@ fn parse_yaml_flow_value(
     if inner.is_empty() {
       return Ok(ArrayVal([]))
     }
-    let parts = split_top_level_commas(inner)
+    let parts = match split_top_level_commas(inner) {
+      Some(p) => p
+      None => return Err("Unbalanced YAML flow collection (line \{line_no})")
+    }
     let out : Array[ConfigValue] = []
     for i, p in parts {
       let pt = p.trim().to_owned()
@@ -360,7 +453,7 @@ fn parse_yaml_flow_value(
         }
         continue
       }
-      match parse_yaml_scalar_value(pt, anchors, line_no) {
+      match parse_yaml_scalar_value(pt, anchors, line_no, in_flow=true) {
         Ok(v) => out.push(v)
         Err(e) => return Err(e)
       }
@@ -374,7 +467,10 @@ fn parse_yaml_flow_value(
     if inner.is_empty() {
       return Ok(MapVal([]))
     }
-    let parts = split_top_level_commas(inner)
+    let parts = match split_top_level_commas(inner) {
+      Some(p) => p
+      None => return Err("Unbalanced YAML flow collection (line \{line_no})")
+    }
     let entries : Array[(String, ConfigValue)] = []
     let seen : @hashmap.HashMap[String, Int32] = @hashmap.HashMap([])
     let explicit_seen : @hashmap.HashMap[String, Bool] = @hashmap.HashMap([])
@@ -398,7 +494,8 @@ fn parse_yaml_flow_value(
               "Duplicate key '\{ck}' in YAML flow mapping (line \{line_no})",
             )
           }
-          let val = match parse_yaml_scalar_value(rv, anchors, line_no) {
+          let val = match
+            parse_yaml_scalar_value(rv, anchors, line_no, in_flow=true) {
             Ok(v) => v
             Err(e) => return Err(e)
           }
@@ -435,11 +532,11 @@ fn parse_yaml_flow_value(
 }
 
 ///|
-fn split_top_level_commas(s : String) -> Array[String] {
+fn split_top_level_commas(s : String) -> Array[String]? {
   let out : Array[String] = []
   let buf = StringBuilder()
   let mut quote : Char? = None
-  let mut depth = 0
+  let closing : Array[Char] = []
   let chars : Array[Char] = []
   for c in s {
     chars.push(c)
@@ -458,18 +555,18 @@ fn split_top_level_commas(s : String) -> Array[String] {
         }
       }
       None =>
-        if ch == '"' || ch == '\'' {
+        if (ch == '"' || ch == '\'') && begins_yaml_quote(chars, i) {
           quote = Some(ch)
           buf.write_char(ch)
         } else if ch == '[' || ch == '{' {
-          depth += 1
+          closing.push(if ch == '[' { ']' } else { '}' })
           buf.write_char(ch)
         } else if ch == ']' || ch == '}' {
-          if depth > 0 {
-            depth -= 1
+          if closing.pop() != Some(ch) {
+            return None
           }
           buf.write_char(ch)
-        } else if ch == ',' && depth == 0 {
+        } else if ch == ',' && closing.is_empty() {
           out.push(buf.to_string())
           buf.reset()
         } else {
@@ -478,8 +575,11 @@ fn split_top_level_commas(s : String) -> Array[String] {
     }
     i += 1
   }
+  if !closing.is_empty() || quote != None {
+    return None
+  }
   out.push(buf.to_string())
-  out
+  Some(out)
 }
 
 ///|
@@ -576,6 +676,59 @@ fn consume_block_scalar(
 }
 
 ///|
+/// Flow folding for plain scalars in all three block contexts. A single
+/// break folds to a space. N blank lines between content lines give N line
+/// feeds. Leave trailing trivia to the enclosing collection.
+fn parse_yaml_continued_scalar(
+  first : String,
+  lines : Array[YLine],
+  start : Int32,
+  min_indent : Int32,
+  anchors : @hashmap.HashMap[String, ConfigValue],
+) -> Result[(ConfigValue, Int32), String] {
+  let buf = StringBuilder()
+  buf.write_string(first)
+  let mut idx = start
+  while idx < lines.length() {
+    let mut next = idx
+    while next < lines.length() && lines[next].trimmed.is_empty() {
+      next += 1
+    }
+    if next == lines.length() ||
+      lines[next].indent < min_indent ||
+      lines[next].is_blank_or_comment {
+      break
+    }
+    let ln = lines[next]
+    if idx == start &&
+      strip_yaml_inline_comment(lines[start - 1].trimmed) !=
+      lines[start - 1].trimmed {
+      return Err("Cannot continue a commented scalar (line \{ln.line_no})")
+    }
+    if ln.has_tab_indent ||
+      split_yaml_key_colon(ln.trimmed) != None ||
+      ln.trimmed == "-" ||
+      ln.trimmed.has_prefix("- ") {
+      return Err(
+        "Unexpected nested YAML content after scalar (line \{ln.line_no})",
+      )
+    }
+    buf.write_string(if next == idx { " " } else { "\n".repeat(next - idx) })
+    let content = strip_yaml_inline_comment(ln.trimmed)
+    buf.write_string(content)
+    idx = next + 1
+    if content != ln.trimmed {
+      break
+    }
+  }
+  match
+    parse_yaml_scalar_value(buf.to_string(), anchors, lines[start - 1].line_no) {
+    Ok(v) => Ok((v, idx))
+    Err(e) => Err(e)
+  }
+}
+
+///|
 fn parse_yaml_block_node(
   lines : Array[YLine],
   start_idx : Int32,
@@ -637,31 +790,13 @@ fn parse_yaml_block_node(
       Err(e) => Err(e)
     }
   } else {
-    // Plain multiline scalar at `block_indent`
-    let sbuf = StringBuilder()
-    let start_ln = lines[idx].line_no
-    let mut first = true
-    while idx < n {
-      if lines[idx].is_blank_or_comment {
-        break
-      }
-      if lines[idx].indent < block_indent {
-        break
-      }
-      if !first && split_yaml_key_colon(lines[idx].trimmed) != None {
-        break
-      }
-      if !first {
-        sbuf.write_char(' ')
-      }
-      sbuf.write_string(strip_yaml_inline_comment(lines[idx].trimmed))
-      first = false
-      idx += 1
-    }
-    match parse_yaml_scalar_value(sbuf.to_string(), anchors, start_ln) {
-      Ok(v) => Ok((v, idx))
-      Err(e) => Err(e)
-    }
+    parse_yaml_continued_scalar(
+      strip_yaml_inline_comment(tr),
+      lines,
+      idx + 1,
+      block_indent,
+      anchors,
+    )
   }
 }
 
@@ -785,6 +920,14 @@ fn parse_yaml_map_node(
       }
     }
 
+    if header_anchor is Some(name) &&
+      (
+        !valid_yaml_anchor(name) ||
+        effective_rhs.has_prefix("*") ||
+        effective_rhs.has_prefix("&")
+      ) {
+      return Err("Invalid or unsupported anchor (line \{ln.line_no})")
+    }
     let val : ConfigValue = match
       parse_yaml_block_scalar_header(effective_rhs) {
       Some((is_folded, chomp, explicit_ind)) => {
@@ -850,25 +993,18 @@ fn parse_yaml_map_node(
             Err(e) => return Err(e)
           }
         } else {
-          // Check if plain multiline continuation lines follow at indent > map_indent
-          let sbuf = StringBuilder()
-          sbuf.write_string(effective_rhs)
-          while idx < n &&
-                !lines[idx].is_blank_or_comment &&
-                lines[idx].indent > map_indent {
-            if split_yaml_key_colon(lines[idx].trimmed) != None ||
-              lines[idx].trimmed == "-" ||
-              lines[idx].trimmed.has_prefix("- ") {
-              return Err(
-                "Invalid nested block after inline scalar on key '\{canon_key}' (line \{lines[idx].line_no})",
-              )
+          match
+            parse_yaml_continued_scalar(
+              effective_rhs,
+              lines,
+              idx,
+              map_indent + 1,
+              anchors,
+            ) {
+            Ok((value, after)) => {
+              idx = after
+              value
             }
-            sbuf.write_char(' ')
-            sbuf.write_string(strip_yaml_inline_comment(lines[idx].trimmed))
-            idx += 1
-          }
-          match parse_yaml_scalar_value(sbuf.to_string(), anchors, ln.line_no) {
-            Ok(v) => v
             Err(e) => return Err(e)
           }
         }
@@ -1033,20 +1169,21 @@ fn parse_yaml_seq_node(
             }
             Err(e) => return Err(e)
           }
-        None => {
-          let sbuf = StringBuilder()
-          sbuf.write_string(clean_after)
-          for k = item_end_start; k < item_end; k = k + 1 {
-            if !lines[k].is_blank_or_comment {
-              sbuf.write_char(' ')
-              sbuf.write_string(strip_yaml_inline_comment(lines[k].trimmed))
+        None =>
+          match
+            parse_yaml_continued_scalar(
+              clean_after,
+              lines,
+              item_end_start,
+              seq_indent + 1,
+              anchors,
+            ) {
+            Ok((value, after)) => {
+              items.push(value)
+              item_end = after
             }
-          }
-          match parse_yaml_scalar_value(sbuf.to_string(), anchors, ln.line_no) {
-            Ok(v) => items.push(v)
             Err(e) => return Err(e)
           }
-        }
       }
     }
 

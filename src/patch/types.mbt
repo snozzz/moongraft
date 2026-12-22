@@ -57,5 +57,5 @@ pub(all) struct CherryPickResult {
 ///|
 /// True if the structural patch / cherry-pick applied with zero conflicts.
 pub fn CherryPickResult::is_clean(self : CherryPickResult) -> Bool {
-  self.conflict_count == 0
+  self.conflict_count == 0 && self.syntax_valid
 }

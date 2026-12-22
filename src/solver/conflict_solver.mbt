@@ -5,16 +5,28 @@ pub(all) struct SolveResult {
   resolved_text : String
   initial_conflicts : Int32
   remaining_conflicts : Int32
+  syntax_valid : Bool
   had_diff3_base : Bool
   language : @cst.Language
   events : Array[@merger.ResolutionEvent]
 }
 
 ///|
+/// A marker-free file may still be an invalid configuration.
+pub fn SolveResult::is_clean(self : SolveResult) -> Bool {
+  self.remaining_conflicts == 0 && self.syntax_valid
+}
+
+///|
 /// Parsed segment from a file with inline `<<<<<<< / ||||||| / ======= / >>>>>>>` conflict markers.
 priv enum ConflictSegment {
   CleanText(String)
-  MarkerHunk(base_body~ : String, left_body~ : String, right_body~ : String)
+  MarkerHunk(
+    base_body~ : String,
+    left_body~ : String,
+    right_body~ : String,
+    has_base~ : Bool,
+  )
 }
 
 ///|
@@ -35,12 +47,56 @@ pub fn solve_conflicted_file(
     None => @lang.detect_language(path, content=probe_clean)
   }
 
+  let config = lang == @cst.Toml || lang == @cst.Yaml || lang == @cst.Json
   if marker_count == 0 {
+    // Older versions emitted markers inside a value. Preserve the original
+    // bytes instead of guessing which part of the line belongs to each side.
+    let valid = !config ||
+      @config_model.validate_config_strict(conflicted_source, lang).valid
+    let unresolved = if !valid &&
+      (
+        conflicted_source.contains("<<<<<<<") ||
+        conflicted_source.contains(">>>>>>>") ||
+        conflicted_source.contains("|||||||") ||
+        conflicted_source.contains("=======")
+      ) {
+      1
+    } else {
+      0
+    }
     return {
       resolved_text: conflicted_source,
-      initial_conflicts: 0,
-      remaining_conflicts: 0,
+      initial_conflicts: unresolved,
+      remaining_conflicts: unresolved,
+      syntax_valid: valid,
       had_diff3_base: false,
+      language: lang,
+      events: [],
+    }
+  }
+
+  // A full marker block inside e.g. a multiline TOML string is ambiguous.
+  // Do not rewrite those bytes. Without an ancestor, an empty side can also
+  // stand for either a deletion or an addition.
+  if config &&
+    (
+      @config_model.validate_config_strict(conflicted_source, lang).valid ||
+      segments
+      .iter()
+      .any(fn(seg) {
+        match seg {
+          MarkerHunk(has_base=false, left_body~, right_body~, ..) =>
+            left_body.trim().is_empty() != right_body.trim().is_empty()
+          _ => false
+        }
+      })
+    ) {
+    return {
+      resolved_text: conflicted_source,
+      initial_conflicts: marker_count,
+      remaining_conflicts: marker_count,
+      syntax_valid: false,
+      had_diff3_base: any_base,
       language: lang,
       events: [],
     }
@@ -51,7 +107,7 @@ pub fn solve_conflicted_file(
   // or identical edits, an empty base hunk is exact; if any 2-way hunk mutates the SAME
   // key to different values without a known base, keep conservative conflict protection!
   let base_doc = reconstruct_side(segments, 0)
-  let left_doc = reconstruct_side(segments, 1)
+  let left_doc = probe_clean
   let right_doc = reconstruct_side(segments, 2)
 
   if !any_base && !is_two_way_base_safe(base_doc, left_doc, right_doc, lang) {
@@ -59,6 +115,7 @@ pub fn solve_conflicted_file(
       resolved_text: conflicted_source,
       initial_conflicts: marker_count,
       remaining_conflicts: marker_count,
+      syntax_valid: false,
       had_diff3_base: false,
       language: lang,
       events: [],
@@ -73,11 +130,13 @@ pub fn solve_conflicted_file(
   let mres = @merger.merge_3way(base_doc, left_doc, right_doc, opts)
 
   // Never worsen conflict count compared to original conflicted file
-  if mres.conflict_count > marker_count {
+  if mres.conflict_count > marker_count ||
+    (config && mres.conflict_count == marker_count) {
     return {
       resolved_text: conflicted_source,
       initial_conflicts: marker_count,
       remaining_conflicts: marker_count,
+      syntax_valid: false,
       had_diff3_base: any_base,
       language: lang,
       events: mres.events,
@@ -88,6 +147,7 @@ pub fn solve_conflicted_file(
     resolved_text: mres.merged_text,
     initial_conflicts: marker_count,
     remaining_conflicts: mres.conflict_count,
+    syntax_valid: mres.syntax_valid,
     had_diff3_base: any_base,
     language: lang,
     events: mres.events,
@@ -101,7 +161,7 @@ fn reconstruct_side(segments : Array[ConflictSegment], side : Int32) -> String {
   for seg in segments {
     match seg {
       CleanText(s) => buf.write_string(s)
-      MarkerHunk(base_body~, left_body~, right_body~) =>
+      MarkerHunk(base_body~, left_body~, right_body~, ..) =>
         match side {
           0 => buf.write_string(base_body)
           1 => buf.write_string(left_body)
@@ -153,6 +213,7 @@ fn parse_conflict_markers(
       let right_buf = StringBuilder()
       let mut base_label = "BASE"
       let mut state = 1 // 1=in_left, 2=in_base, 3=in_right
+      let mut has_base = false
       let mut closed = false
       let mut right_label = "THEIRS"
 
@@ -160,7 +221,7 @@ fn parse_conflict_markers(
       while j < n {
         let cur = lines[j]
         if state == 1 && cur.has_prefix("|||||||") {
-          saw_base = true
+          has_base = true
           base_label = extract_marker_label(cur, "|||||||", "BASE")
           state = 2
         } else if (state == 1 || state == 2) &&
@@ -182,6 +243,7 @@ fn parse_conflict_markers(
       }
 
       if closed {
+        saw_base = saw_base || has_base
         let prior = clean_buf.to_string()
         if !prior.is_empty() {
           segments.push(CleanText(prior))
@@ -195,6 +257,7 @@ fn parse_conflict_markers(
         count += 1
         segments.push(
           MarkerHunk(
+            has_base~,
             base_body=base_buf.to_string(),
             left_body=left_buf.to_string(),
             right_body=right_buf.to_string(),

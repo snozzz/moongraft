@@ -82,35 +82,22 @@ def strict_json_loads(text: str) -> Any:
     return json.loads(text, object_pairs_hook=no_dups)
 
 
-def find_node() -> str:
-    for cand in [
-        shutil.which("node"),
-        "/home/snoz/pwntools/.toolchains/nvm/versions/node/v22.14.0/bin/node",
-    ]:
-        if cand and Path(cand).exists():
-            return cand
-    raise RuntimeError("node executable not found")
+def find_tool(name: str, override: str) -> str:
+    binary = shutil.which(os.environ.get(override) or name)
+    if binary:
+        return binary
+    if name == "moon" and not os.environ.get(override):
+        fallback = Path.home() / ".moon/bin/moon"
+        if fallback.is_file():
+            return str(fallback)
+    raise RuntimeError(f"Cannot find {name}. Add it to PATH or set {override}.")
 
 
-def find_moon() -> str | None:
-    for cand in [
-        os.environ.get("MOON_BIN"),
-        shutil.which("moon"),
-        "/tmp/moon_home/bin/moon",
-        str(Path.home() / ".moon" / "bin" / "moon"),
-    ]:
-        if cand and Path(cand).exists():
-            return cand
-    return None
-
-
-NODE = find_node()
-MOON = find_moon()
+NODE = find_tool("node", "NODE_BIN")
+MOON = find_tool("moon", "MOON_BIN")
 
 
 def get_cli_cmd() -> list[str]:
-    if not MOON:
-        raise RuntimeError("MoonBit is required to verify the current checkout")
     subprocess.run([MOON, "build", "--target", "js", "--release"], cwd=ROOT, check=True, stdout=sys.stderr)
     return [NODE, str(CLI_JS)]
 
@@ -162,8 +149,6 @@ def run_git_merge_file(
 
 
 def check_moonbit_compiles(mbt_dir: Path, merged_mbt_code: str) -> bool:
-    if not MOON:
-        raise RuntimeError("MoonBit compiler missing")
     (mbt_dir / "lib.mbt").write_text(merged_mbt_code, encoding="utf-8")
     proc = subprocess.run(
         [MOON, "check"],
@@ -576,6 +561,100 @@ def check_git_driver(cli: list[str], tmp: Path) -> None:
     assert bad.returncode == 2 and broken.read_bytes() == before
 
 
+def check_conflict_roundtrips(cli: list[str], tmp: Path) -> None:
+    """Check complete marker lines, solver exit status and piped output."""
+    def toml_files(*texts: str) -> list[str]:
+        paths = []
+        for role, text in zip(("base", "left", "right"), texts, strict=True):
+            path = tmp / f"port-{role}.toml"
+            path.write_text(text, encoding="utf-8")
+            paths.append(str(path))
+        return paths
+
+    inputs = toml_files(*(f"port = {port}\n" for port in (80, 8080, 9090)))
+    merged = tmp / "port-merged.toml"
+    for style in ("merge", "diff3", "zdiff3"):
+        result = run_cli(cli, ["merge", *inputs, "-o", str(merged), "--style", style, "--json"])
+        assert result.returncode == 1 and not json.loads(result.stdout)["syntax_valid"]
+        before = merged.read_bytes()
+        assert before.startswith(b"<<<<<<< ") and b"\nport = 8080\n" in before and b"\nport = 9090\n" in before
+        solved = run_cli(cli, ["solve", str(merged), "--in-place", "--style", style, "--json"])
+        report = json.loads(solved.stdout)
+        assert solved.returncode == 1 and report["remaining_conflicts"] == 1 and not report["syntax_valid"]
+        assert merged.read_bytes() == before
+    for option in ("--lang", "--style"):
+        assert run_cli(cli, ["merge", *inputs, "-o", str(merged), option, "typo"]).returncode == 2
+        assert merged.read_bytes() == before
+
+    invalid = "v = 'broken\n"
+    bad = toml_files(invalid, invalid, invalid)
+    for cmd in ("merge", "cherry-pick"):
+        result = run_cli(cli, [cmd, *bad, "--style", "zdiff3", "--json"])
+        report = json.loads(result.stdout)
+        assert result.returncode == 1 and report["conflict_count"] > 0 and not report["syntax_valid"]
+        assert report["merged_text"].startswith("<<<<<<< ")
+
+    # Exceed a typical stdout pipe buffer and check the tail as well as the status.
+    tail = "# " + "工作流" * 40000 + "\n"
+    large = toml_files(*(f"port = {port}\n" + tail for port in (80, 8080, 9090)))
+    raw = run_cli(cli, ["merge", *large])
+    report = run_cli(cli, ["merge", *large, "--json"])
+    assert raw.returncode == report.returncode == 1
+    assert raw.stdout.endswith(tail) and raw.stdout == json.loads(report.stdout)["merged_text"]
+
+
+def check_yaml_review_cases(cli: list[str], tmp: Path) -> None:
+    """Reject invalid YAML and candidates that drop a paragraph or ignore a deletion."""
+    yaml_file = tmp / "review.yml"
+    valid = tmp / "valid.yml"
+    valid.write_text("message: hello\n", encoding="utf-8")
+    for bad in ("message: build: release\n", "a: value # end\n  hidden\n", "a: {key: a[6]}\n"):
+        try:
+            strict_yaml_load_all(bad)
+        except yaml.YAMLError:
+            pass
+        else:
+            raise AssertionError(f"Bad test input parsed by PyYAML: {bad!r}")
+        yaml_file.write_text(bad, encoding="utf-8")
+        paths = [str(valid), str(valid), str(yaml_file)]
+        for args in (["validate-config", str(yaml_file)], ["merge", *paths], ["solve", str(yaml_file)],
+                     ["cherry-pick", *paths], ["verify-merge", *paths, str(yaml_file)]):
+            proc = run_cli(cli, [*args, "--json"])
+            assert proc.returncode == 1, (args, proc.stdout, proc.stderr)
+
+    for gap in ("\n\n", "\n\n\n", "\r\n  \r\n"):
+        base = "a:\n  - foo\n    bar\n  - other\n"
+        left = base.replace("foo\n", "foo" + gap)
+        right = base.replace("other", "last")
+        expected = strict_yaml_load_all(left.replace("other", "last"))
+        assert expected != strict_yaml_load_all(right)
+        for a, b in ((left, right), (right, left)):
+            rc, text = run_moongraft_merge(cli, tmp, "review.yml", base, a, b)
+            assert rc == 0 and strict_yaml_load_all(text) == expected, (rc, text)
+            for candidate, status in ((right, 1), (text, 0)):
+                audit_candidate(cli, tmp, base, a, b, candidate, status)
+
+    base = "steps:\n  - run: old\n  - run: keep\n"
+    left = base.replace("  - run: old\n", "")
+    right = base.replace("old", "new")
+    for a, b in ((left, right), (right, left)):
+        rc, text = run_moongraft_merge(cli, tmp, "review.yml", base, a, b)
+        assert rc == 1 and "<<<<<<<" in text
+        for candidate in (left, right):
+            audit_candidate(cli, tmp, base, a, b, candidate, 1)
+
+
+def audit_candidate(cli: list[str], tmp: Path, base: str, left: str, right: str, candidate: str, status: int) -> None:
+    files = []
+    for role, text in zip(("base", "left", "right", "candidate"), (base, left, right, candidate), strict=True):
+        path = tmp / f"review-{role}.yml"
+        path.write_text(text, encoding="utf-8")
+        files.append(str(path))
+    proc = run_cli(cli, ["verify-merge", *files, "--json"])
+    report = json.loads(proc.stdout)
+    assert proc.returncode == status and report["passed"] is (status == 0), (candidate, report)
+
+
 def main() -> int:
     cli_cmd = get_cli_cmd()
 
@@ -588,6 +667,8 @@ def main() -> int:
         )
         (mbt_sandbox / "moon.pkg").write_text("", encoding="utf-8")
 
+        check_conflict_roundtrips(cli_cmd, tmp)
+        check_yaml_review_cases(cli_cmd, tmp)
         check_git_driver(cli_cmd, tmp)
         script_checks = check_script_merges(cli_cmd, tmp)
 
@@ -990,7 +1071,7 @@ def main() -> int:
                     ) from exc
                 assert_3way_semantic_conservation(vb, vl, vr, vm)
                 return True
-            assert "<<<<<<<" in out, f"TOML trial {t} returned rc={rc} without conflict markers:\n{out}"
+            assert rc == 1 and "<<<<<<<" in out, f"TOML trial {t} returned rc={rc} without conflict markers:\n{out}"
             return False
 
         def check_yaml_one(t_item: tuple[int, tuple[str, str, str]]) -> bool:
@@ -1012,7 +1093,7 @@ def main() -> int:
                         f"YAML trial {t} SILENTLY LOST MODIFICATION on rc=0!\n{exc}\nBase:\n{b_s}\nLeft:\n{l_s}\nRight:\n{r_s}\nMerged:\n{out}"
                     ) from exc
                 return True
-            assert "<<<<<<<" in out, f"YAML trial {t} returned rc={rc} without conflict markers:\n{out}"
+            assert rc == 1 and "<<<<<<<" in out, f"YAML trial {t} returned rc={rc} without conflict markers:\n{out}"
             return False
 
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -1097,6 +1178,7 @@ def main() -> int:
         summary = {
             "cli_backend": "js",
             "yaml_script_checks": script_checks,
+            "config_review_regressions": "passed",
             "git_driver_and_verify_merge": "passed",
             "builtin_suite_cases": suite_data["total_cases"],
             "builtin_resolvable_passed": f"{suite_data['moongraft_clean_on_resolvable']}/{suite_data['expected_clean_cases']}",

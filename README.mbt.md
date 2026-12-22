@@ -6,7 +6,7 @@
 
 MoonGraft is a pure MoonBit library and CLI for syntax-aware three-way merges of MoonBit sources, manifests, and structured configuration files. It parses a lossless concrete syntax tree, matches declarations and keyed entries, and combines `base`, `left`, and `right`. It also exposes structural diff, conflict-marker solving, structural cherry-pick, rename analysis, and multi-workspace reconciliation.
 
-For JSON, TOML, and YAML, a candidate clean result is checked by a strict parser and a three-way conservation pass. An invalid or lossy candidate must remain a conflict. These checks cover the syntax and cases implemented in this repository. They do not claim complete support for every feature in every language specification and do not replace compilers, schemas, or application tests.
+For JSON/JSONC, TOML and YAML, MoonGraft parses a proposed clean result and compares its values with all three revisions. An invalid or lossy candidate must remain a conflict. These checks cover the syntax and cases implemented in this repository. They do not claim complete support for every feature in every language specification and do not replace compilers, schemas, or application tests.
 
 **[中文复核指南](docs/config-merge-verification.zh-CN.md)** · [December changes](CHANGELOG.md) · [Runnable YAML and TOML inputs](examples/config-merge)
 
@@ -155,7 +155,7 @@ The main responsibilities are split across `src/cst` and `src/lang` for lossless
 
 ## CLI and Git merge driver
 
-The helper builds the JavaScript target when needed. Set `-p` to the logical path so language detection is deterministic, use `-o` to write output, and use `--json` for a structured report:
+The helper uses MoonBit's incremental JavaScript build when the toolchain is available. Set `-p` to the logical path so language detection is deterministic, use `-o` to write output, and use `--json` for a structured report:
 
 ```bash
 ./scripts/moongraft-cli.sh merge \
@@ -174,7 +174,9 @@ The helper builds the JavaScript target when needed. Set `-p` to the logical pat
 ./scripts/moongraft-cli.sh setup
 ```
 
-For `merge`, `cherry-pick` and `verify-merge`, status `0` means success. Status `1` means an unresolved merge or a rejected candidate. Status `2` indicates an argument, I/O or UTF-8 decoding error. A decoding failure leaves the destination untouched. With `--json`, check the exit code as well as the report.
+For `merge`, `solve`, `cherry-pick` and `verify-merge`, status `0` means success. Status `1` means an unresolved merge or a rejected candidate. Status `2` indicates an argument, I/O or UTF-8 decoding error. A decoding failure leaves the destination untouched. With `--json`, check the exit code as well as the report.
+
+Use `SolveResult.is_clean()` in MoonBit. For a configuration file, both `remaining_conflicts == 0` and `syntax_valid == true` are required. A malformed file can have no recognizable markers. Git conflict markers now start on their own lines. Legacy inline markers remain in place for manual resolution. A two-way hunk with one empty side cannot establish which side deleted or added the content.
 
 `setup` prints the Git configuration for review. Its command assumes `moongraft` is on `PATH`. A checkout can instead use the absolute path to `scripts/moongraft-cli.sh`. Keep the argument order `%O %A %B -o %A -p %P`. The harness installs the generated driver in an isolated test repository and checks both the Git index and the resulting files.
 
@@ -202,7 +204,10 @@ It also checks conflict markers and CLI subcommands:
 
 ```bash
 python3 scripts/verify_harness.py
+python3 scripts/check_package.py
 ```
+
+The package check builds a local zip, verifies its metadata and public interface, and compiles a separate consumer against the extracted module. It also compares the CLI version with `moon.mod`. This step does not publish a release. The optional publish workflow runs only on manual dispatch and reads authentication from the repository secret `MOONCAKES_CREDENTIALS` or `MOONCAKES_OAUTH_CODE`. Never put credentials in a workflow input, issue or log.
 
 CI also runs `scripts/check_toml_corpus.py` against a pinned revision of [toml-lang/toml-test](https://github.com/toml-lang/toml-test/tree/96fd088448ec0f4d9f061c730ed7854399c46faf) (MIT). The fixtures are fetched separately. The check compares acceptance, rejection and byte preservation on identical merges. It does not compare the complete decoded value tree against the upstream JSON files.
 
@@ -210,7 +215,7 @@ The stable TOML namespace-reopen regression, invalid date/time and Int64 example
 
 ## Scope and references
 
-The original `PROPOSAL.md` is a historical design document. Current parser coverage and limitations are described here and in the verification guide. JSON and JSONC share a parser that permits comments and trailing commas. YAML support targets common workflows and configuration files. Comments outside scalar content and presentation-only edits are outside the semantic comparison.
+The [December 5 design draft](docs/archive/PROPOSAL-2026-12-05.md) is archived. Its claims of complete parser coverage exceed the implemented scope. Current parser coverage and limitations are described here and in the verification guide. JSON and JSONC share a parser that permits comments and trailing commas. YAML support targets common workflows and configuration files with string keys. Quote scalar keys such as `"true"` and `"42"`. Tags, complex keys, numeric overflow and unsupported anchor names are rejected or outside scope. Anonymous arrays with competing moves, overlapping edits or ambiguous duplicate deletions can require manual review. Comments outside scalar content and presentation-only edits are outside the semantic comparison.
 
 The current implementation includes frontends for MoonBit and its manifests, JSON/JSONC, TOML, YAML, TypeScript/JavaScript, Python, Rust, Go, and C/C++. It intentionally does not load foreign `tree-sitter` grammars or expand C preprocessor macros. The configuration parser follows the covered portions of the [TOML 1.0.0 specification](https://toml.io/en/v1.0.0) and [YAML 1.2.2 specification](https://yaml.org/spec/1.2.2/).
 

@@ -254,3 +254,97 @@ test "concurrent replacements of an anonymous item cannot be concatenated" {
   )
   assert_false(ok)
 }
+
+///|
+test "plain YAML scalar folding preserves each intervening empty line" {
+  for
+    (gap, expected) in [
+      ("\n", "one two"),
+      ("\n\n", "one\ntwo"),
+      ("\r\n  \r\n\r\n", "one\n\ntwo"),
+    ] {
+    let text = "one" + gap + "    two\n"
+    let value : @config_model.ConfigValue = StrVal(expected)
+    assert_eq(
+      @config_model.parse_yaml_strict("a:\n  - " + text + "\n  - end\n"),
+      Ok(MapVal([("a", ArrayVal([value, StrVal("end")]))])),
+    )
+    assert_eq(
+      @config_model.parse_yaml_strict("a: " + text + "\nnext: 2\n"),
+      Ok(MapVal([("a", value), ("next", IntVal(2L))])),
+    )
+    assert_eq(@config_model.parse_yaml_strict(text), Ok(value))
+  }
+}
+
+///|
+test "plain YAML rejects embedded mapping indicators but preserves quoted and URL colons" {
+  for
+    bad in [
+      "message: build: release\n", "message: build:\trelease\n", "message: build:\n",
+      "steps:\n  - run: echo 'a: b'\n", "x: {msg: a: b}\n", "x: - item\n", "x: [a, b]]\n",
+      "x: {foo: test]}\n", "x: [a, {foo: 1]\n", "x: @invalid\n", "x: one\n  # end\n  two\n",
+    ] {
+    assert_true(@config_model.parse_yaml_strict(bad) is Err(_))
+  }
+  for
+    good in [
+      "message: 'build: release'\n", "message: \"build: release\"\n", "x: app:latest\n",
+      "x: https://example.org:8443/foo#anchor\n", "x: {msg: 'a: b', nested: [\"a,b\", {key: ok}]}\n",
+      "x: abc # comment: also valid\n", "x: |\n  a: b\n", "x: 12:34:56\n",
+    ] {
+    assert_true(@config_model.parse_yaml_strict(good) is Ok(_))
+  }
+}
+
+///|
+test "YAML string-key model never silently merges boolean or numeric keys into quoted keys" {
+  for key in ["true", "42", "null", "~", "0x1", "-23", "1.5"] {
+    let plain = key + ": value\n"
+    let quoted = "'" + key + "': value\n"
+    let (ok, _) = @config_model.verify_3way_config_conservation(
+      plain,
+      quoted,
+      plain,
+      plain,
+      @cst.Yaml,
+    )
+    assert_false(ok)
+    assert_true(@config_model.parse_yaml_strict(quoted) is Ok(_))
+  }
+  assert_true(@config_model.parse_yaml_strict("on: push\n") is Ok(_))
+}
+
+///|
+test "malformed anchors, flow tokens and post-comment continuations fail closed" {
+  for
+    invalid in [
+      "x: foo # comment\n  hidden\n", "x: &\n", "x: &foo: bar\n", "x: {k: a[6]}\n",
+      "x: [a{b}]\n", "x: &test abc\ny: &second *test\n",
+    ] {
+    assert_true(@config_model.parse_yaml_strict(invalid) is Err(_))
+  }
+  assert_eq(
+    @config_model.parse_yaml_strict("x: don't # extra: detail\n"),
+    Ok(MapVal([("x", StrVal("don't"))])),
+  )
+  assert_true(
+    @config_model.parse_yaml_strict("x: [hello, it's fine]\n") is Ok(_),
+  )
+}
+
+///|
+test "YAML scalar types stay distinct across quoted strings and numbers" {
+  let input = "v: [01, -0012, .5, 1., 4.5e+2, '1', 1_000, 0b10]\n"
+  let values : @config_model.ConfigValue = ArrayVal([
+    IntVal(1L),
+    IntVal(-12L),
+    FloatVal(".5"),
+    FloatVal("1."),
+    FloatVal("4.5e+2"),
+    StrVal("1"),
+    StrVal("1_000"),
+    StrVal("0b10"),
+  ])
+  assert_eq(@config_model.parse_yaml_strict(input), Ok(MapVal([("v", values)])))
+}

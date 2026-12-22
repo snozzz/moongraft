@@ -4,6 +4,10 @@ All notable changes to `MoonGraft` (`snozzz/moongraft`) are documented in this f
 
 ## [0.4.0] - 2026-12-22 (source candidate)
 
+- Preserved full lines for configuration conflicts and kept forced `zdiff3` rejections visible. `SolveResult` now includes `syntax_valid` and `is_clean()`. Callers constructing this record directly need to provide the new field.
+- Corrected paragraph folding, plain colon validation and flow collection checks in YAML. Ambiguous typed keys require explicit quoting. Anonymous sequence verification now distinguishes deletion, replacement and insertion positions.
+- Kept every distinct edit in workspace deletion conflicts. The CLI drains large output before returning status 1 and rejects unknown language or marker options with status 2.
+- Added cross-backend tests and a local package consumer check. The manual publication workflow now accepts credentials through repository secrets only.
 - Added the read-only `verify_config_merge` API and `verify-merge` command for checking a proposed merge against the three input revisions. The report identifies lost edits and invalid inputs.
 - Fixed the loss of trailing hash-prefixed script lines in YAML workflow steps. Preserve physical line endings, folding, literal whitespace and quoted `<<` keys. Merge independent edits to adjacent anonymous steps when each position has an unambiguous result.
 - Fixed TOML literal strings, nested collections, multiline continuations, raw control characters, and descendant headers under dotted keys. The Node CLI rejects undecodable input before any output write.

@@ -95,3 +95,120 @@ test "JSON numbers do not inherit TOML-only syntax" {
   }
   assert_true(@config_model.parse_json_strict("[-1, 0, 1.0e+4]") is Ok(_))
 }
+
+///|
+test "anonymous arrays detect delete versus replace regardless of syntax and branch order" {
+  for
+    (lang, b, l, r) in [
+      (@cst.Json, "[1]", "[]", "[2]"),
+      (@cst.Toml, "x = [1,2,3]\n", "x = [1,3]\n", "x = [1,4,3]\n"),
+      (
+        @cst.Yaml,
+        "steps:\n  - run: old\n  - run: keep\n",
+        "steps:\n  - run: keep\n",
+        "steps:\n  - run: new\n  - run: keep\n",
+      ),
+    ] {
+    for (left, right) in [(l, r), (r, l)] {
+      for candidate in [b, l, r] {
+        let (passed, _) = @config_model.verify_3way_config_conservation(
+          b, left, right, candidate, lang,
+        )
+        assert_false(passed)
+      }
+    }
+  }
+}
+
+///|
+test "anonymous arrays preserve independent edits, insertion gaps and multiplicity" {
+  for
+    (b, l, r, expected, wrong) in [
+      ("[1,2,3]", "[1,3]", "[1,2,4]", "[1,4]", "[4,1]"),
+      ("[1,2,3]", "[2,3]", "[1,2]", "[2]", "[]"),
+      ("[1,2]", "[1,3,2]", "[1,4]", "[1,3,4]", "[1,4,3]"),
+      ("[1,2]", "[3,2]", "[1,3]", "[3,3]", "[3]"),
+      ("[1,2]", "[1,3,2]", "[1,4,2]", "[1,3,4,2]", "[1,4,3,3,2]"),
+      ("[1,2]", "[1,3,2]", "[1,3,2,4]", "[1,3,2,4]", "[1,3,3,2,4]"),
+      ("[1,2,3]", "[1,4,2,3]", "[1,2,3,5]", "[1,4,2,3,5]", "[1,2,4,3,5]"),
+    ] {
+    for (left, right) in [(l, r), (r, l)] {
+      let (ok, _) = @config_model.verify_3way_config_conservation(
+        b,
+        left,
+        right,
+        expected,
+        @cst.Json,
+      )
+      let (bad, _) = @config_model.verify_3way_config_conservation(
+        b,
+        left,
+        right,
+        wrong,
+        @cst.Json,
+      )
+      assert_true(ok)
+      assert_false(bad)
+    }
+  }
+}
+
+///|
+test "ambiguous anonymous replacements, moves and duplicate deletions stay unresolved" {
+  for
+    (b, l, r, m) in [
+      ("[1,2]", "[2,1]", "[1,3]", "[3,1]"),
+      ("[1,2]", "[3,1,2]", "[1,3,2]", "[3,1,3,2]"),
+      ("[1,1,2]", "[1,2]", "[3,1,2]", "[3,2]"),
+      ("[1,2]", "[2]", "[8,9,2]", "[8,9,2]"),
+    ] {
+    let (ok, _) = @config_model.verify_3way_config_conservation(
+      b,
+      l,
+      r,
+      m,
+      @cst.Json,
+    )
+    assert_false(ok)
+  }
+}
+
+///|
+test "delete and edit every pair of positions in anonymous arrays up to six elements" {
+  fn render(n : Int32, deleted : Int32, edited : Int32) -> String {
+    let parts : Array[String] = []
+    for i = 0; i < n; i = i + 1 {
+      if i != deleted {
+        parts.push(if i == edited { "99" } else { i.to_string() })
+      }
+    }
+    "[" + parts.join(",") + "]"
+  }
+  for n = 1; n <= 6; n = n + 1 {
+    let base = render(n, -1, -1)
+    for deletion = 0; deletion < n; deletion = deletion + 1 {
+      let remove = render(n, deletion, -1)
+      for edit = 0; edit < n; edit = edit + 1 {
+        let replace = render(n, -1, edit)
+        let both = render(n, deletion, edit)
+        for (l, r) in [(remove, replace), (replace, remove)] {
+          for
+            (candidate, expected) in [
+              (both, deletion != edit),
+              (remove, false),
+              (replace, false),
+            ] {
+            let (ok, _) = @config_model.verify_3way_config_conservation(
+              base,
+              l,
+              r,
+              candidate,
+              @cst.Json,
+            )
+            assert_eq(ok, expected)
+          }
+        }
+      }
+    }
+  }
+}

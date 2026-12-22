@@ -199,7 +199,13 @@ pub fn make_conflict_node(
   let r_lines = @diff3.split_lines_lossless(right_text)
   let (rendered, count) = @diff3.render_hunks(
     [@diff3.Conflict(base=b_lines, left=l_lines, right=r_lines)],
-    options.style,
+    // A forced conflict may reject identical but invalid inputs. Trimming
+    // both sides with zdiff3 would remove the entire hunk in this case.
+    if options.style == @diff3.ZDiff3 && left_text == right_text {
+      @diff3.Diff3
+    } else {
+      options.style
+    },
     options.labels,
   )
   (
