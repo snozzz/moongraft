@@ -117,6 +117,17 @@ fn begins_yaml_quote(chars : Array[Char], i : Int32) -> Bool {
   while k >= 0 && (chars[k] == ' ' || chars[k] == '\t') {
     k -= 1
   }
+  if k + 1 < i {
+    // A quoted scalar may follow an anchor or a sequence indicator.
+    let mut start = k
+    while start > 0 && chars[start - 1] != ' ' && chars[start - 1] != '\t' {
+      start -= 1
+    }
+    if start >= 0 &&
+      (chars[start] == '&' || (start == k && chars[start] == '-')) {
+      return true
+    }
+  }
   k < 0 ||
   chars[k] == ':' ||
   chars[k] == '[' ||

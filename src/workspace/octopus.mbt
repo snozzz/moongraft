@@ -172,198 +172,133 @@ pub fn reconcile_agent_workspaces(
   let mut diff3_saved = 0
 
   for path in all_paths {
-    let base_opt = base_files.get(path)
-    match base_opt {
-      Some(b_content) => {
-        let mut deleted_by_any = false
-        let modified_versions : Array[String] = []
-        for tree in agent_trees {
-          match tree.get(path) {
-            None => deleted_by_any = true
-            Some(v) => if v != b_content { modified_versions.push(v) }
-          }
-        }
-
-        let sample = if !modified_versions.is_empty() {
-          modified_versions[0]
-        } else {
-          b_content
-        }
-        let lang = @lang.detect_language(path, content=sample)
-
-        if !deleted_by_any && modified_versions.is_empty() {
-          merged_files[path] = b_content
-          clean_files += 1
-          reports.push({
-            path,
-            language: lang.slug(),
-            status: Unchanged,
-            conflict_count: 0,
-            line_diff3_conflicts: 0,
-            merged_content: Some(b_content),
-            semantic_hazards: [],
-          })
-        } else if deleted_by_any && modified_versions.is_empty() {
-          clean_files += 1
-          reports.push({
-            path,
-            language: lang.slug(),
-            status: DeletedCleanly,
-            conflict_count: 0,
-            line_diff3_conflicts: 0,
-            merged_content: None,
-            semantic_hazards: [],
-          })
-        } else if deleted_by_any && !modified_versions.is_empty() {
-          // Delete-Modify conflict at file granularity!
-          let (c_text, _) = @diff3.render_hunks(
-            [
-              @diff3.Conflict(
-                base=@diff3.split_lines_lossless(b_content),
-                left=[],
-                right=@diff3.split_lines_lossless(modified_versions[0]),
-              ),
-            ],
-            @diff3.Diff3,
-            @diff3.MergeLabels::new(
-              "BASE", "DELETED_BY_AGENT", "MODIFIED_BY_AGENT",
-            ),
-          )
-          merged_files[path] = c_text
-          conflicted_files += 1
-          reports.push({
-            path,
-            language: lang.slug(),
-            status: ConflictedFile,
-            conflict_count: 1,
-            line_diff3_conflicts: 1,
-            merged_content: Some(c_text),
-            semantic_hazards: [],
-          })
-        } else if modified_versions.length() == 1 {
-          // Route even a single-agent modification through the normal
-          // 3-way merge gate. Directly forwarding the branch text would let
-          // invalid TOML/YAML bypass strict validation and conservation.
-          let (mres, hazards) = merge_n_way_file(
-            path,
-            b_content,
-            modified_versions,
-            propagate_renames~,
-          )
-          merged_files[path] = mres.merged_text
-          if mres.is_clean() {
-            clean_files += 1
-            if mres.line_diff3_conflicts > 0 {
-              diff3_saved += mres.line_diff3_conflicts
-            }
-            reports.push({
-              path,
-              language: lang.slug(),
-              status: ModifiedSingleAgent,
-              conflict_count: 0,
-              line_diff3_conflicts: mres.line_diff3_conflicts,
-              merged_content: Some(mres.merged_text),
-              semantic_hazards: hazards,
-            })
-          } else {
-            conflicted_files += 1
-            reports.push({
-              path,
-              language: lang.slug(),
-              status: ConflictedFile,
-              conflict_count: mres.conflict_count,
-              line_diff3_conflicts: mres.line_diff3_conflicts,
-              merged_content: Some(mres.merged_text),
-              semantic_hazards: hazards,
-            })
-          }
-        } else {
-          let (mres, hazards) = merge_n_way_file(
-            path,
-            b_content,
-            modified_versions,
-            propagate_renames~,
-          )
-          merged_files[path] = mres.merged_text
-          if mres.is_clean() {
-            clean_files += 1
-            if mres.line_diff3_conflicts > 0 {
-              diff3_saved += mres.line_diff3_conflicts
-            }
-            reports.push({
-              path,
-              language: lang.slug(),
-              status: MergedStructurallyClean,
-              conflict_count: 0,
-              line_diff3_conflicts: mres.line_diff3_conflicts,
-              merged_content: Some(mres.merged_text),
-              semantic_hazards: hazards,
-            })
-          } else {
-            conflicted_files += 1
-            reports.push({
-              path,
-              language: lang.slug(),
-              status: ConflictedFile,
-              conflict_count: mres.conflict_count,
-              line_diff3_conflicts: mres.line_diff3_conflicts,
-              merged_content: Some(mres.merged_text),
-              semantic_hazards: hazards,
-            })
-          }
-        }
-      }
-      None => {
-        // Newly added file by one or more agents
-        let additions : Array[String] = []
-        for tree in agent_trees {
-          match tree.get(path) {
-            Some(v) => additions.push(v)
-            None => ()
-          }
-        }
-        let lang = @lang.detect_language(
-          path,
-          content=if !additions.is_empty() { additions[0] } else { "" },
-        )
-        // Route new files through the same merge gate, including the
-        // single-agent case. This prevents invalid TOML/YAML additions from
-        // being reported as clean by direct text forwarding.
-        let (mres, hazards) = merge_n_way_file(
-          path,
-          "",
-          additions,
-          propagate_renames~,
-        )
-        merged_files[path] = mres.merged_text
-        if mres.is_clean() {
-          clean_files += 1
-          if mres.line_diff3_conflicts > 0 {
-            diff3_saved += mres.line_diff3_conflicts
-          }
-          reports.push({
-            path,
-            language: lang.slug(),
-            status: AddedCleanly,
-            conflict_count: 0,
-            line_diff3_conflicts: mres.line_diff3_conflicts,
-            merged_content: Some(mres.merged_text),
-            semantic_hazards: hazards,
-          })
-        } else {
-          conflicted_files += 1
-          reports.push({
-            path,
-            language: lang.slug(),
-            status: ConflictedFile,
-            conflict_count: mres.conflict_count,
-            line_diff3_conflicts: mres.line_diff3_conflicts,
-            merged_content: Some(mres.merged_text),
-            semantic_hazards: hazards,
-          })
-        }
+    let base = base_files.get(path)
+    let mut deleted = false
+    let changes : Array[String] = []
+    for tree in agent_trees {
+      match tree.get(path) {
+        None => if base != None { deleted = true }
+        Some(v) => if base != Some(v) { changes.push(v) }
       }
     }
+    let sample = if changes.is_empty() {
+      base.unwrap_or("")
+    } else {
+      changes[0]
+    }
+    let lang = @lang.detect_language(path, content=sample)
+    if deleted && changes.is_empty() {
+      clean_files += 1
+      reports.push({
+        path,
+        language: lang.slug(),
+        status: DeletedCleanly,
+        conflict_count: 0,
+        line_diff3_conflicts: 0,
+        merged_content: None,
+        semantic_hazards: [],
+      })
+      continue
+    }
+    if deleted {
+      // A deletion conflicts with each distinct edited snapshot. Keep all
+      // revisions in separate, complete hunks even if they disagree.
+      let hunks : Array[@diff3.Hunk3] = []
+      let seen : Map[String, Bool] = Map([])
+      let original = @diff3.split_lines_lossless(base.unwrap())
+      for text in changes {
+        if !seen.contains(text) {
+          seen[text] = true
+          hunks.push(
+            @diff3.Conflict(
+              base=original,
+              left=[],
+              right=@diff3.split_lines_lossless(text),
+            ),
+          )
+        }
+      }
+      let (text, count) = @diff3.render_hunks(
+        hunks,
+        @diff3.Diff3,
+        @diff3.MergeLabels::new("BASE", "DELETED_BY_AGENT", "MODIFIED_BY_AGENT"),
+      )
+      merged_files[path] = text
+      conflicted_files += 1
+      reports.push({
+        path,
+        language: lang.slug(),
+        status: ConflictedFile,
+        conflict_count: count,
+        line_diff3_conflicts: count,
+        merged_content: Some(text),
+        semantic_hazards: [],
+      })
+      continue
+    }
+
+    // Keep untouched source files byte-for-byte. Configurations must pass
+    // validation even when no agent modified the original.
+    if changes.is_empty() &&
+      lang != @cst.Toml &&
+      lang != @cst.Yaml &&
+      lang != @cst.Json {
+      merged_files[path] = sample
+      clean_files += 1
+      reports.push({
+        path,
+        language: lang.slug(),
+        status: Unchanged,
+        conflict_count: 0,
+        line_diff3_conflicts: 0,
+        merged_content: Some(sample),
+        semantic_hazards: [],
+      })
+      continue
+    }
+    let ancestor = match base {
+      Some(text) => text
+      // An absent JSON file is not a document containing zero bytes.
+      // Validate identical additions directly. Independent object creations
+      // use an empty object as their common set of keys.
+      None if lang == @cst.Json && changes.iter().all(fn(v) { v == sample }) =>
+        sample
+      None if lang == @cst.Json &&
+        changes.iter().all(fn(v) { v.trim_start().has_prefix("{") }) => "{}"
+      None => ""
+    }
+    let (result, hazards) = merge_n_way_file(
+      path,
+      ancestor,
+      changes,
+      propagate_renames~,
+    )
+    merged_files[path] = result.merged_text
+    let status = if !result.is_clean() {
+      conflicted_files += 1
+      ConflictedFile
+    } else {
+      clean_files += 1
+      diff3_saved += result.line_diff3_conflicts
+      if base == None {
+        AddedCleanly
+      } else if changes.is_empty() {
+        Unchanged
+      } else if changes.length() == 1 {
+        ModifiedSingleAgent
+      } else {
+        MergedStructurallyClean
+      }
+    }
+    reports.push({
+      path,
+      language: lang.slug(),
+      status,
+      conflict_count: result.conflict_count,
+      line_diff3_conflicts: result.line_diff3_conflicts,
+      merged_content: Some(result.merged_text),
+      semantic_hazards: hazards,
+    })
   }
 
   {

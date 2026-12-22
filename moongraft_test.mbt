@@ -323,3 +323,21 @@ test "verify-merge detects missing YAML paragraph breaks in both directions" {
     }
   }
 }
+
+///|
+test "configuration delimiters are interpreted in the YAML context" {
+  for
+    source in [
+      "message: don't # annotation\n", "steps:\n  - run: |\n      echo [\n      echo it's ok\n",
+      "defaults: &a \"a # b\"\nvalue: *a\n", "url: https://example.org/hello(foo\n",
+    ] {
+    let result = @moongraft.merge(source, source, source, path="app.yml")
+    assert_true(result.is_clean())
+    assert_eq(result.merged_text, source)
+  }
+  for source in ["a: [1, 2\n", "values: {a: [1, 2}\n", "k: \"unclosed\n"] {
+    assert_false(
+      @moongraft.merge(source, source, source, path="app.yml").is_clean(),
+    )
+  }
+}

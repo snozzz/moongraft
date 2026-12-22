@@ -138,7 +138,9 @@ pub fn verify_well_formed(
   if tree.has_error {
     issues.push("CST parser reported syntax error fragment")
   }
-  if !check_global_delimiters_balanced(source, lang) {
+  // YAML plain strings and block scripts can contain literal unmatched
+  // brackets and apostrophes. Its flow parser checks collection delimiters.
+  if lang != @cst.Yaml && !check_global_delimiters_balanced(source, lang) {
     issues.push("Unbalanced delimiters or unclosed string literal")
   }
   let dups = @cst.find_duplicate_signatures(tree)
