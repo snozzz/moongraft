@@ -56,3 +56,44 @@ test "TOML rejects signed and non-decimal Int64 overflow" {
     @config_model.validate_config_strict(hex_overflow, @cst.Toml).valid,
   )
 }
+
+///|
+test "raw controls and broken continuations are invalid even on a fast forward" {
+  for raw in ["\u{00}", "\u{08}", "\u{0c}", "\u{1f}", "\u{7f}"] {
+    for
+      value in [
+        "'a" + raw + "'",
+        "'''a" + raw + "'''",
+        "\"\"\"a" + raw + "\"\"\"",
+        "1 # " + raw,
+      ] {
+      assert_true(
+        @config_model.parse_toml_strict("x = " + value + "\n") is Err(_),
+      )
+    }
+  }
+  for invalid in ["x = \"\"\"a\\ n\"\"\"", "x = \"\"\"a\\\t\\n\"\"\""] {
+    assert_true(@config_model.parse_toml_strict(invalid) is Err(_))
+  }
+  let good = "x = \"\"\"a\\  \r\n   b\"\"\" # tab\tallowed\n"
+  assert_eq(
+    @config_model.parse_toml_strict(good),
+    Ok(MapVal([("x", StrVal("ab"))])),
+  )
+  assert_true(@config_model.parse_toml_strict("x = \"\\u0000\"\n") is Ok(_))
+}
+
+///|
+test "a dotted ancestor permits new descendant headers but cannot itself be reopened" {
+  let prefix = "server.host = 'localhost'\n"
+  for header in ["[server.tls]", "[[server.routes]]"] {
+    assert_true(
+      @config_model.parse_toml_strict(prefix + header + "\n") is Ok(_),
+    )
+  }
+  for header in ["[server]", "[[server]]", "[server.host.other]"] {
+    assert_true(
+      @config_model.parse_toml_strict(prefix + header + "\n") is Err(_),
+    )
+  }
+}

@@ -23,7 +23,15 @@ extern "js" fn read_file_ffi(path : String) -> FixedArray[String] =
   #| function(path) {
   #|   try {
   #|     const fs = require("node:fs");
-  #|     return ["ok", fs.readFileSync(path, "utf8")];
+  #|     const bytes = fs.readFileSync(path);
+  #|     // Keep any BOM in the source. Never merge replacement characters
+  #|     // silently inserted by Node's default UTF-8 decoder.
+  #|     const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  #|     try {
+  #|       return ["ok", decoder.decode(bytes)];
+  #|     } catch {
+  #|       return ["err", "Invalid UTF-8 in " + path];
+  #|     }
   #|   } catch (e) {
   #|     return ["err", String(e && e.message ? e.message : e)];
   #|   }

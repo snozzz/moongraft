@@ -169,3 +169,19 @@ test "top-level facade extract_patch, apply_patch, and cherry_pick on diverged c
   assert_true(cp.merged_text.contains("tls = true"))
   assert_true(cp.merged_text.contains("level = \"info\""))
 }
+
+///|
+test "invalid TOML cannot be fast-forwarded, picked or added as a new file" {
+  let base = "x = 1\n"
+  let bad = "x = 2 # bad\u{7f}\n"
+  for (l, r) in [(base, bad), (bad, base), (bad, bad)] {
+    let result = @moongraft.merge(base, l, r, path="app.toml")
+    assert_false(result.is_clean())
+    assert_false(result.syntax_valid)
+    assert_true(result.merged_text.contains("<<<<<<<"))
+  }
+  let picked = @moongraft.cherry_pick(base, bad, base, path="app.toml")
+  assert_false(picked.is_clean())
+  let plan = @moongraft.reconcile_workspaces({}, [{ "app.toml": bad }])
+  assert_eq(plan.conflicted_files, 1)
+}

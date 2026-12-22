@@ -169,7 +169,12 @@ fn check_global_delimiters_balanced(
   let stack : Array[Char] = []
   while !sc.is_eof() {
     let ch = sc.peek().unwrap()
-    if ch == '"' || (ch == '\'' && lang != @cst.Rust && lang != @cst.MoonBit) {
+    if lang == @cst.Toml && (ch == '"' || ch == '\'') {
+      if !skip_toml_string(sc) {
+        return false
+      }
+    } else if ch == '"' ||
+      (ch == '\'' && lang != @cst.Rust && lang != @cst.MoonBit) {
       if sc.starts_with("\"\"\"") || sc.starts_with("'''") {
         let delim = sc.slice_chars(sc.pos, sc.pos + 3)
         sc.advance(count=3)
